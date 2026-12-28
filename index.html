@@ -199,6 +199,8 @@
   let netDeadline=0,netBannerUntil=0,netTurnBannerStart=0;
   let netLastSnapshotAt=0,netSnapshotSeq=0,netBoardSig='',netTargets=[];
   let netIntentionalClose=false,netRejected=false,netHostRetries=0;
+  let netResumeToken='',netReconnectTimer=null,netReconnectUntil=0,netReconnectDelay=0;
+  let netLastPongAt=0,netPingSentAt=0,netReconnecting=false;
   let netLastHostScreenKey='',netRandomDropping=false;
   let netStageClearAuthority=false,netPingTimer=null;
   let questConfirm=null; // {kind:'stage'|'rush'|'chaos',area,label,start} awaiting はい/いいえ
@@ -246,6 +248,7 @@
   let phase='play'; // play | countdown | resolve | over
   let turn=1,placedCount=0,countdown=0,lockUntil=0;
   let dragging=null,dragOffset={x:0,y:0},dragStart=null,dragTarget=null,dragAngle=0,holdAfter=null;
+  let dragPointerId=null; // only the pointer that grabbed a piece may move/release it
   let flash=new Set(), popups=[];
   let multDisplay=null; // {x,y,text}
   let allyMax=partyMaxHP(), allyHP=allyMax;
@@ -302,7 +305,14 @@
   function multiParticipantCount(){return multiParticipantNames().length;}
   // Multi quests need at least the host and one guest; a host alone
   // in the room can recruit and edit, but cannot start the quest.
-  function canStartMultiQuest(){return multiParticipantCount()>=2;}
+  function canStartMultiQuest(){
+    if(multiParticipantCount()<2)return false;
+    // A guest who is only briefly disconnected keeps their seat,
+    // but the quest cannot start until someone is actually here.
+    if(multiRole==='host'&&netWs&&netPlayers.length)
+      return netPlayers.filter(p=>p.connected).length>=2;
+    return true;
+  }
   // Keep one 5-character party per participant. Your own row always
   // follows your saved party; other rows start from the default party
   // until online supplies that participant's actual party. Calling
@@ -805,7 +815,7 @@
     body.plugin={color:ch.color,shape:'ball',released:false,isBall:true,charId,r:56};
     if(ch.color==='red')body.parts.forEach(pt=>{pt.collisionFilter.mask&=~VINE_CAT;});
     Body.setStatic(body,true);setSensor(body,true);
-    body.plugin.homeScale=BALL_HOME_SCALE;scalePiece(body,BALL_HOME_SCALE);
+    body.plugin.homeScale=BALL_HOME_SCALE;setPieceScale(body,BALL_HOME_SCALE);
     Body.setPosition(body,{x,y});
     return body;
   }
@@ -820,7 +830,7 @@
     body.plugin={color:'rainbow',shape:'ball',released:false,isBall:true,isSP:true,r:56};
     body.parts.forEach(pt=>{pt.collisionFilter.mask&=~VINE_CAT;}); // red: no vine interference
     Body.setStatic(body,true);setSensor(body,true);
-    body.plugin.homeScale=BALL_HOME_SCALE;scalePiece(body,BALL_HOME_SCALE);
+    body.plugin.homeScale=BALL_HOME_SCALE;setPieceScale(body,BALL_HOME_SCALE);
     Body.setPosition(body,{x,y});
     return body;
   }
@@ -839,6 +849,23 @@
     Body.scale(body,f,f);
     if(body.plugin.outline)body.plugin.outline.forEach(pt=>{pt.x*=f;pt.y*=f;});
     body.plugin.scale=(body.plugin.scale||1)*f;
+  }
+  // Set a piece to an absolute scale (1 = full size, homeScale =
+  // shrunk in its slot). Idempotent: grabbing an already-full-size
+  // ball, or cancelling an already-shrunk one, changes nothing.
+  // The old relative scalePiece(1/homeScale) on every pointerdown
+  // accumulated without bound when extra pointerdowns landed on a
+  // ball that was already grabbed (second finger / palm on the
+  // right-hand ball slots, a missed pointerup after leaving the
+  // screen, ...): each extra grab multiplied the radius by
+  // 1/0.64 while the single cancel only divided once.
+  function setPieceScale(body,target){
+    if(!body||!target)return;
+    const cur=body.plugin.scale||1;
+    const clamped=Math.max(0.1,Math.min(1,target));
+    if(Math.abs(cur-clamped)<0.0001){body.plugin.scale=clamped;return;}
+    scalePiece(body,clamped/cur);
+    body.plugin.scale=clamped;
   }
   function initBalls(){
     const ids=PARTY.map(p=>p.id).sort(()=>Math.random()-.5);
@@ -1256,7 +1283,7 @@
       const bw=body.bounds.max.x-body.bounds.min.x,bh=body.bounds.max.y-body.bounds.min.y;
       const fit=Math.min(1,108/bw,170/bh);
       body.plugin.homeScale=fit;
-      scalePiece(body,fit);
+      setPieceScale(body,fit);
       Body.setPosition(body,{x:SHAPE_SPOTS[i][0],y:SHAPE_SPOTS[i][1]});
       pieces.push(body);
     });
@@ -1398,17 +1425,37 @@
     }
   }
   function netIsSpectator(){return netQuestActive&&!netAuthority;}
-  function netConnect(code,host){
-    netIntentionalClose=false;netRejected=false;
+  function netSaveResume(){
+    try{
+      if(netCode&&netSelfId&&netResumeToken)
+        sessionStorage.setItem('ijinNetResume',JSON.stringify(
+          {code:netCode,id:netSelfId,token:netResumeToken,role:multiRole}));
+      else sessionStorage.removeItem('ijinNetResume');
+    }catch(_){}
+  }
+  function netClearResume(){
+    netResumeToken='';
+    try{sessionStorage.removeItem('ijinNetResume');}catch(_){}
+  }
+  function netConnect(code,host,resume){
+    if(!resume){netIntentionalClose=false;netRejected=false;}
     const url=NET_WS_BASE+'?code='+encodeURIComponent(code)+
       '&host='+(host?'1':'0')+
       '&name='+encodeURIComponent(playerName)+
-      '&party='+encodeURIComponent(partyIds.join(','));
+      '&party='+encodeURIComponent(partyIds.join(','))+
+      (resume&&netSelfId&&netResumeToken
+        ?'&resumeId='+netSelfId+'&resumeToken='+encodeURIComponent(netResumeToken)
+        :'');
     let ws;
     try{ws=new WebSocket(url);}catch(_){
+      if(resume){netScheduleReconnect();return;}
       multiMsg='接続できませんでした';multiMsgUntil=performance.now()+2600;return;
     }
     netWs=ws;netCode=code;
+    ws.onopen=()=>{
+      netLastPongAt=performance.now();
+      if(!document.hidden)netSend({type:'back'});
+    };
     ws.onmessage=ev=>{
       let m=null;try{m=JSON.parse(ev.data);}catch(_){return;}
       if(m)netHandleMessage(m);
@@ -1417,14 +1464,78 @@
       if(netWs===ws)netWs=null;
       if(netPingTimer){clearInterval(netPingTimer);netPingTimer=null;}
       if(netIntentionalClose||netRejected)return;
-      // No reconnect: a dropped connection leaves the room. The
-      // server disbands the room if this was the host, and lets the
-      // others continue (skipping this player) if it was a guest.
+      // Brief drops (tab switch, sleep, screen lock, flaky radio)
+      // reconnect with the resume token instead of leaving the
+      // room. The server keeps the seat for a grace period.
+      if(netSelfId&&netResumeToken&&netCode){
+        netScheduleReconnect();
+        return;
+      }
       netLeaveToMainMenu('接続が切れました');
     };
     ws.onerror=()=>{};
     if(netPingTimer)clearInterval(netPingTimer);
-    netPingTimer=setInterval(()=>netSend({type:'ping'}),20000);
+    netLastPongAt=performance.now();
+    netPingTimer=setInterval(()=>{
+      if(!netWs||netWs.readyState!==1)return;
+      // A socket that stopped answering (half-open after sleep)
+      // is forced closed so the reconnect path can take over.
+      if(netPingSentAt&&netLastPongAt<netPingSentAt&&
+         performance.now()-netPingSentAt>6000){
+        try{netWs.close();}catch(_){}
+        return;
+      }
+      netPingSentAt=performance.now();
+      netSend({type:'ping'});
+    },10000);
+  }
+  function netScheduleReconnect(){
+    if(netIntentionalClose||netRejected)return;
+    if(!netReconnecting){
+      netReconnecting=true;
+      netReconnectUntil=performance.now()+150000;
+      netReconnectDelay=400;
+    }
+    if(performance.now()>netReconnectUntil){
+      netReconnecting=false;
+      netClearResume();
+      netLeaveToMainMenu('接続が切れました');
+      return;
+    }
+    if(netReconnectTimer)clearTimeout(netReconnectTimer);
+    const delay=netReconnectDelay;
+    netReconnectDelay=Math.min(5000,netReconnectDelay*1.7);
+    netReconnectTimer=setTimeout(()=>{
+      netReconnectTimer=null;
+      if(netIntentionalClose||netRejected)return;
+      if(netWs&&(netWs.readyState===0||netWs.readyState===1))return;
+      netConnect(netCode,multiRole==='host',true);
+    },delay);
+  }
+  function netReconnectNow(){
+    if(netIntentionalClose||netRejected)return;
+    if(!netSelfId||!netResumeToken||!netCode)return;
+    if(netWs&&netWs.readyState===1){
+      // Verify the socket is really alive after coming back.
+      netPingSentAt=performance.now();
+      netSend({type:'ping'});
+      netSend({type:'back'});
+      setTimeout(()=>{
+        if(netWs&&netWs.readyState===1&&netLastPongAt<netPingSentAt&&
+           performance.now()-netPingSentAt>4000){
+          try{netWs.close();}catch(_){}
+        }
+      },4200);
+      return;
+    }
+    if(netWs&&netWs.readyState===0)return;
+    if(!netReconnecting){
+      netReconnecting=true;
+      netReconnectUntil=performance.now()+150000;
+    }
+    netReconnectDelay=400;
+    if(netReconnectTimer){clearTimeout(netReconnectTimer);netReconnectTimer=null;}
+    netConnect(netCode,multiRole==='host',true);
   }
   function netCreateRoom(){
     multiMsg='接続中…';multiMsgUntil=performance.now()+10000;
@@ -1437,7 +1548,12 @@
   }
   function netCloseIntentional(){
     netIntentionalClose=true;
+    netReconnecting=false;
+    if(netReconnectTimer){clearTimeout(netReconnectTimer);netReconnectTimer=null;}
     if(netPingTimer){clearInterval(netPingTimer);netPingTimer=null;}
+    // Explicit leave: no grace period on the server.
+    if(netWs&&netWs.readyState===1)netSend({type:'leave'});
+    netClearResume();
     if(netWs){try{netWs.close();}catch(_){}netWs=null;}
     netCode='';netSelfId=0;netPlayers=[];netPhase='';
     netTurnIndex=-1;netTurnSeq=0;netAuthority=false;
@@ -1491,6 +1607,11 @@
       if(m.reason==='room_exists'&&multiRole==='host'&&netHostRetries<20){
         netHostRetries++;netCreateRoom();return;
       }
+      if(m.reason==='resume_expired'){
+        netReconnecting=false;netClearResume();
+        netLeaveToMainMenu('接続が切れました');
+        return;
+      }
       const msgs={no_room:'部屋が見つかりません',full:'部屋が満員です',
         started:'既に開始しています',room_exists:'部屋を作れませんでした'};
       multiMsg=msgs[m.reason]||'接続できませんでした';
@@ -1501,12 +1622,74 @@
       return;
     }
     if(m.type==='welcome'){
+      const wasReconnecting=netReconnecting;
+      netReconnecting=false;netReconnectDelay=0;
+      if(netReconnectTimer){clearTimeout(netReconnectTimer);netReconnectTimer=null;}
       netSelfId=m.id;netCode=m.code||netCode;netPhase=m.phase||'lobby';
+      if(m.resumeToken)netResumeToken=m.resumeToken;
       multiRoomCode=netCode;multiOpen=false;multiMsg='';
+      if(Array.isArray(m.players)){
+        const me=m.players[m.index];
+        if(me)multiRole=me.host?'host':'guest';
+      }
+      netSaveResume();
+      if(m.resumed&&m.phase==='battle'){
+        // Back into the running quest with the same seat.
+        netQuestActive=true;netPhase='battle';
+        netTurnIndex=m.turnIndex;netTurnSeq=m.turnSeq;
+        if(Array.isArray(m.players))netSyncPlayers(m.players);
+        netAuthority=multiSelfIndex===m.turnIndex;
+        netStageClearAuthority=false;
+        netTurnBannerStart=performance.now();
+        const hadLocalBoard=screen==='battle'||screen==='stageclear';
+        if(m.state&&!(netAuthority&&hadLocalBoard&&m.deadlineIn!==null&&m.deadlineIn!==undefined)){
+          netApplySnapshot(m.state,true);
+        }
+        if(screen!=='stageclear'&&screen!=='areaclear'&&screen!=='defeat')
+          screen='battle';
+        if(netAuthority){
+          if(screen==='stageclear'){netStageClearAuthority=true;}
+          else if(m.deadlineIn===null||m.deadlineIn===undefined){
+            // Our turn had not started yet (or the page reloaded):
+            // run turn-start effects as the new authority.
+            if(!hadLocalBoard&&m.state)screen='battle';
+            startTurn();
+          }else{
+            netDeadline=performance.now()+m.deadlineIn;
+            netSendSnapshot(true); // resync spectators from our board
+          }
+        }else{
+          netDeadline=0;
+        }
+        if(wasReconnecting){menuMsg='再接続しました';menuMsgUntil=performance.now()+2200;}
+        return;
+      }
+      if(m.resumed){
+        // Lobby resume: keep the current screen; guests re-follow
+        // the host, the host re-announces their screen.
+        netLastHostScreenKey='';
+        netApplyRoom(m);
+        if(multiRole==='host'){
+          if(m.hostScreen&&m.hostScreen.screen==='formation'&&!multiFormation)
+            multiFormation=normalizeMultiQuest(m.hostScreen.quest);
+          netSend({type:'party',partyIds:partyIds.slice()});
+          netSend({type:'hostScreen',
+            screen:multiFormation?'formation':'quest',
+            quest:multiFormation?{kind:multiFormation.kind,area:multiFormation.area}:null});
+        }
+        if(wasReconnecting){menuMsg='再接続しました';menuMsgUntil=performance.now()+2200;}
+        return;
+      }
       screen='home';stageSelectOpen=true;partySelectOpen=false;partyDraftIds=null;
       netLastHostScreenKey='';
       netApplyRoom(m);
       if(multiRole==='host'){multiFormation=null;multiParticipantsOpen=false;}
+      return;
+    }
+    if(m.type==='pong'){netLastPongAt=performance.now();return;}
+    if(m.type==='deadline'){
+      if(netAuthority&&m.turnSeq===netTurnSeq&&m.deadlineIn!==null&&m.deadlineIn!==undefined)
+        netDeadline=performance.now()+m.deadlineIn;
       return;
     }
     if(m.type==='hostLeft'){
@@ -1617,7 +1800,7 @@
     return {shape:pl.shape,color:pl.color,charId:pl.charId||null,
       isBall:!!pl.isBall,isSP:!!pl.isSP,released:!!pl.released,
       burned:!!pl.burned,revealed:!!pl.revealed,
-      scale:pl.scale||1,homeScale:pl.homeScale||1,
+      scale:Math.max(0.1,Math.min(1,pl.scale||1)),homeScale:pl.homeScale||1,
       outline:pl.outline?pl.outline.map(pt=>[netRound(pt.x),netRound(pt.y)]):null,
       parts,x:netRound(b.position.x),y:netRound(b.position.y),
       angle:Math.round(b.angle*1000)/1000,
@@ -1685,7 +1868,7 @@
   function netMakePieceFrom(s){
     let body;
     if(s.isBall||s.shape==='circle'){
-      const r=(s.isBall?56:60)*(s.scale||1);
+      const r=(s.isBall?56:60)*Math.max(0.1,Math.min(1,s.scale||1));
       const opts=s.isBall
         ?{density:((s.color==='green'||s.isSP)&&waterActive())?.0018:.0012,
           friction:.2,frictionStatic:.25,frictionAir:.003,restitution:.03,
@@ -1706,7 +1889,8 @@
     Body.setAngle(body,s.angle||0);
     body.plugin={color:s.color,shape:s.shape,released:!!s.released,
       isBall:!!s.isBall,isSP:!!s.isSP,charId:s.charId||undefined,
-      burned:!!s.burned,revealed:!!s.revealed,scale:s.scale||1,
+      burned:!!s.burned,revealed:!!s.revealed,
+      scale:Math.max(0.1,Math.min(1,s.scale||1)),
       homeScale:s.homeScale||1,
       outline:s.outline?s.outline.map(pt=>({x:pt[0],y:pt[1]})):undefined,
       r:s.isBall?56:undefined};
@@ -1874,8 +2058,7 @@
       const unplaced=pieces.filter(b=>!b.plugin.released&&!b.plugin.burned);
       for(const body of unplaced){
         if(phase!=='play'||placedCount>=5||!netAuthority)break;
-        if(body.plugin.homeScale&&body.plugin.homeScale<1)
-          scalePiece(body,1/body.plugin.homeScale);
+        setPieceScale(body,1);
         Body.setPosition(body,{x:110+Math.random()*500,y:690});
         if(body.plugin.isBall)Body.setAngle(body,0);
         Body.setStatic(body,false);Sleeping.set(body,false);
@@ -1887,6 +2070,16 @@
     netRandomDropping=false;
   }
   function drawNetOverlay(){
+    if(netReconnecting){
+      ctx.save();
+      ctx.textAlign='center';ctx.textBaseline='middle';
+      ctx.fillStyle='rgba(2,6,23,.72)';
+      ctx.beginPath();ctx.roundRect(W/2-170,54,340,52,14);ctx.fill();
+      ctx.strokeStyle='#d4af37';ctx.lineWidth=2;ctx.stroke();
+      ctx.fillStyle='#fff';ctx.font='900 26px sans-serif';
+      ctx.fillText('再接続中…',W/2,81);
+      ctx.restore();ctx.textAlign='left';
+    }
     if(!netQuestActive)return;
     if(screen!=='battle'&&screen!=='stageclear')return;
     const now=performance.now();
@@ -2245,7 +2438,7 @@
     const hidden=lightActive()&&!hasColor(body,'purple')&&!body.plugin.revealed;
     const c=hidden?{main:'#f8fafc',edge:'#cbd5e1'}:COLORS[body.plugin.color];
     if(body.plugin.isBall){
-      const r=56*(body.plugin.scale||1);
+      const r=56*Math.max(0.1,Math.min(1,body.plugin.scale||1));
       ctx.save();
       if(flash.has(body)){ctx.shadowColor='#fff';ctx.shadowBlur=34;}
       if(hidden){
@@ -4652,6 +4845,7 @@
     return best;
   }
   canvas.addEventListener('pointerdown',e=>{
+    if(dragging)return; // second finger / palm must not re-grab (ball scale bug)
     if(screen==='title'){if(titleStartHit(e))screen='home';e.preventDefault();return;}
     if(screen==='home'){if(gachaOpen){gachaHit(e);e.preventDefault();return;}if(favoriteSelectOpen){favoriteSelectHit(e);e.preventDefault();return;}if(partySelectOpen){partySelectPointerDown(e);e.preventDefault();return;}if(stageSelectOpen){stageSelectHit(e);e.preventDefault();return;}menuHit(e);e.preventDefault();return;}
     if(screen==='stageclear'){
@@ -4677,8 +4871,8 @@
       if(d<best){best=d;body=b;}
     });
     if(!body)return;
-    if(body.plugin.homeScale&&body.plugin.homeScale<1)scalePiece(body,1/body.plugin.homeScale);
-    dragging=body;dragOffset={x:body.position.x-p.x,y:body.position.y-p.y};
+    setPieceScale(body,1);
+    dragging=body;dragPointerId=(e&&e.pointerId!==undefined)?e.pointerId:null;dragOffset={x:body.position.x-p.x,y:body.position.y-p.y};
     dragStart={x:body.position.x,y:body.position.y};
     dragTarget={x:body.position.x,y:body.position.y};
     dragAngle=body.angle;
@@ -4688,6 +4882,7 @@
   canvas.addEventListener('pointermove',e=>{
     if(screen==='home'&&partySelectOpen){partySelectPointerMove(e);e.preventDefault();return;}
     if(!dragging)return;
+    if(dragPointerId!==null&&e.pointerId!==undefined&&e.pointerId!==dragPointerId)return;
     const p=pointerPos(e);
     dragTarget={x:Math.max(0,Math.min(W,p.x+dragOffset.x)),
                 y:Math.max(50,Math.min(H-40,p.y+dragOffset.y))};
@@ -4701,8 +4896,8 @@
   }
   function cancelDrag(){
     if(!dragging)return;
-    const body=dragging;dragging=null;dragTarget=null;
-    if(body.plugin.homeScale&&body.plugin.homeScale<1)scalePiece(body,body.plugin.homeScale);
+    const body=dragging;dragging=null;dragTarget=null;dragPointerId=null;
+    setPieceScale(body,body.plugin.homeScale||1);
     Body.setPosition(body,dragStart);Body.setAngle(body,dragAngle);
     Body.setVelocity(body,{x:0,y:0});Body.setAngularVelocity(body,0);
     Body.setStatic(body,true);setSensor(body,true);
@@ -4737,6 +4932,7 @@
   }
   function endDrag(e){
     if(!dragging)return;
+    if(e&&dragPointerId!==null&&e.pointerId!==undefined&&e.pointerId!==dragPointerId)return;
     const body=dragging;
     const moved=Math.hypot(body.position.x-dragStart.x,body.position.y-dragStart.y);
     const cancel=(e&&e.type==='pointercancel')||body.position.y<ALLY_BAR_Y;
@@ -4744,7 +4940,7 @@
       cancelDrag();
       if(e)e.preventDefault();return;
     }
-    dragging=null;dragTarget=null;
+    dragging=null;dragTarget=null;dragPointerId=null;
     releasePiece(body);
     netSendSnapshot(true);
     if(e)e.preventDefault();
@@ -4757,6 +4953,23 @@
     if(screen==='home'&&partySelectOpen&&partySelectPointerUp(e)){e.preventDefault();return;}
     endDrag(e);
   });
+  canvas.addEventListener('lostpointercapture',e=>{
+    if(dragging)endDrag({type:'pointercancel',pointerId:e.pointerId,preventDefault(){}});
+  });
+  // Leaving the screen (tab switch / lock / sleep) must not end
+  // the match: tell the server we are away (turn deadline pauses),
+  // and on return verify/repair the socket immediately.
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden){
+      if(dragging)cancelDrag();
+      netSend({type:'away'});
+    }else{
+      netReconnectNow();
+    }
+  });
+  window.addEventListener('online',()=>netReconnectNow());
+  window.addEventListener('pageshow',()=>{if(!document.hidden)netReconnectNow();});
+  window.addEventListener('pagehide',()=>netSend({type:'away'}));
   canvas.addEventListener('wheel',e=>{
     if(screen==='home'&&partySelectOpen&&!questConfirm){
       partyScrollY+=e.deltaY*(e.deltaMode===1?33:1);clampPartyScrollY();e.preventDefault();
@@ -4941,6 +5154,19 @@
     requestAnimationFrame(loop);
   }
   setupEncounter(0,0);
+  // Reload / tab discard within the grace period: resume the seat.
+  try{
+    const saved=JSON.parse(sessionStorage.getItem('ijinNetResume')||'null');
+    if(saved&&saved.code&&saved.id&&saved.token){
+      netCode=saved.code;netSelfId=saved.id;netResumeToken=saved.token;
+      multiRole=saved.role==='host'?'host':'guest';
+      multiRoomCode=saved.code;
+      screen='home';stageSelectOpen=true;
+      netReconnecting=true;
+      netReconnectUntil=performance.now()+150000;
+      netConnect(saved.code,multiRole==='host',true);
+    }
+  }catch(_){}
   requestAnimationFrame(loop);
 })();
 document.addEventListener('touchmove',e=>{e.preventDefault();},{passive:false});
