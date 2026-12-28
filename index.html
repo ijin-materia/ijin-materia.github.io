@@ -3008,11 +3008,11 @@
     ieyasu:[.1371,.8629],kinjiro:[.2056,.7944],hanzo:[.1935,.8024],
     musashi:[0.1342,0.8686],okita:[0.0526,0.9482],hokusai:[0.1570,0.8317],komachi:[0.1335,0.8707],amakusa:[0.1413,0.8580]
   };
-  // Batch 4 main-menu placement from the approved preview
-  // (720x1280): [scale, x, y], drawn width = 520 x scale.
+  // Batch 4 main-menu placement matching the approved preview
+  // (720x1280): [drawn width, x, y] of the full-body image.
   const HOME_CHAR_BATCH4={
-    musashi:[2.0,-160,-41],okita:[2.0,-167,-216],hokusai:[1.8,-91,15],
-    komachi:[2.0,-118,-165],amakusa:[1.9,-87,-164]
+    musashi:[1478,-358,-166],okita:[1119,-200,106],hokusai:[1276,-278,-48],
+    komachi:[1318,-291,-81],amakusa:[1287,-270,-144]
   };
   // Face size on the main menu is unified against Nobunaga: each
   // character is scaled so the face (skin area) comes out the same
@@ -3051,7 +3051,7 @@
     let w,y;
     const b4=HOME_CHAR_BATCH4[ch.id];
     if(b4){
-      w=520*b4[0];y=b4[2];
+      w=b4[0];y=b4[2];
       const h=w*360/248,x=b4[1];
       ensureHomeHiRes(ch.id);
       const im=(homeHiResId===ch.id&&homeHiResImg&&homeHiResImg.complete&&homeHiResImg.naturalWidth)
