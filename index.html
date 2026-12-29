@@ -83,7 +83,7 @@
     [
       {id:'hideyoshi',color:'red',label:'豊臣秀吉',hp:3500,atk:1400},
       {id:'kenshin',color:'blue',label:'上杉謙信',hp:4000,atk:1300},
-      {id:'saigo',color:'green',label:'西郷隆盛',hp:4500,atk:1400},
+      {id:'saigo',color:'green',label:'西郷隆盛',hp:4500,atk:1300},
       {id:'yamato_takeru',color:'yellow',label:'ヤマトタケル',hp:4000,atk:1600},
       {id:'yoritomo',color:'purple',label:'源頼朝',hp:4000,atk:1200}
     ],
@@ -3357,20 +3357,60 @@
   // characters (their name shows as ？？？ and attribute/HP/attack
   // stay hidden wherever the roster is listed).
   const silhouetteCache={};
+  // Party-card artwork sizing, unified to batch 2 (approved preview
+  // 2026-12-29): batch 2 is drawn exactly as before (full image into
+  // the frame); everyone else is scaled by their alpha bounding box
+  // so the drawn height is 90% of the frame with the top at 8%.
+  // Loli characters (genpaku/kinjiro/okita) stay a bit lower
+  // (83%, top 15%); shingen/masakado a bit bigger (93%, top 5%).
+  // Fractions are [x0,y0,x1,y1] of the full-body image.
+  const PARTY_ART_ALPHA={
+    nobunaga:[.1855,.1111,.8105,1],ryoma:[.1492,.1167,.8468,1],
+    shotoku:[.0685,.125,.9315,1],himiko:[.0887,.0083,.9113,1],
+    seimei:[.1129,.1222,.8871,.9861],
+    genpaku:[.1774,.1944,.8226,.9667],masamune:[.1613,.1222,.8387,.9667],
+    ieyasu:[.1452,.125,.8548,.9667],kinjiro:[.2137,.1944,.7823,.9639],
+    hanzo:[.2016,.1222,.7944,.9667],
+    musashi:[.1335,.124,.8651,.9648],okita:[.054,.1436,.9446,.9648],
+    hokusai:[.1733,.125,.8267,.9639],komachi:[.1491,.125,.8537,.958],
+    amakusa:[.1406,.1299,.858,.9639],
+    keiji:[.1321,.1162,.9091,.6279],noguchi:[.1435,.1455,.8239,.8301],
+    shingen:[.1747,.0967,.7983,.7666],gennai:[.2216,.1025,.8991,.792],
+    masakado:[.1562,.084,.7486,.7725]
+  };
+  const PARTY_ART_LOLI=new Set(['genpaku','kinjiro','okita']);
+  const PARTY_ART_BIGGER=new Set(['shingen','masakado']);
   function drawCharImage(ch,x,y,w,h,owned){
     const im=IMGS[ch.id+'Full'];
     if(!im||!im.complete||!im.naturalWidth)return false;
-    if(owned){ctx.drawImage(im,x,y,w,h);return true;}
-    let sil=silhouetteCache[ch.id];
-    if(!sil){
-      sil=document.createElement('canvas');sil.width=248;sil.height=360;
-      const sctx=sil.getContext('2d');
-      sctx.drawImage(im,0,0,sil.width,sil.height);
-      sctx.globalCompositeOperation='source-in';
-      sctx.fillStyle='#020617';sctx.fillRect(0,0,sil.width,sil.height);
-      silhouetteCache[ch.id]=sil;
+    let src=im;
+    if(!owned){
+      let sil=silhouetteCache[ch.id];
+      if(!sil){
+        sil=document.createElement('canvas');sil.width=248;sil.height=360;
+        const sctx=sil.getContext('2d');
+        sctx.drawImage(im,0,0,sil.width,sil.height);
+        sctx.globalCompositeOperation='source-in';
+        sctx.fillStyle='#020617';sctx.fillRect(0,0,sil.width,sil.height);
+        silhouetteCache[ch.id]=sil;
+      }
+      src=sil;
     }
-    ctx.drawImage(sil,x,y,w,h);
+    const bb=PARTY_ART_ALPHA[ch.id];
+    if(!bb){ctx.drawImage(src,x,y,w,h);return true;} // batch 2: as before
+    const sw=src.width||src.naturalWidth,sh=src.height||src.naturalHeight;
+    const sx=bb[0]*sw,sy=bb[1]*sh,scw=(bb[2]-bb[0])*sw,sch=(bb[3]-bb[1])*sh;
+    const hPct=PARTY_ART_LOLI.has(ch.id)?83:PARTY_ART_BIGGER.has(ch.id)?93:90;
+    const topPct=PARTY_ART_LOLI.has(ch.id)?15:PARTY_ART_BIGGER.has(ch.id)?5:8;
+    const dh=h*hPct/100,dw=dh*scw/sch;
+    const dx=x+w/2-dw/2,dy=y+h*topPct/100;
+    // Clip to the card width (frame is centred in the 120px card,
+    // so allow the frame margin on each side) like the preview.
+    const margin=(120-w)/2;
+    ctx.save();
+    ctx.beginPath();ctx.rect(x-margin,y-6,w+margin*2,h+12);ctx.clip();
+    ctx.drawImage(src,sx,sy,scw,sch,dx,dy,dw,dh);
+    ctx.restore();
     return true;
   }
   function drawFavoriteSelect(){
@@ -4179,8 +4219,7 @@
       ctx.fillStyle='rgba(15,23,42,.82)';
       ctx.strokeStyle=COLORS[ch.color].main;ctx.lineWidth=3;
       ctx.beginPath();ctx.roundRect(r.x,r.y,r.w,r.h,16);ctx.fill();ctx.stroke();
-      const im=IMGS[ch.id+'Full'];
-      if(im&&im.complete&&im.naturalWidth)ctx.drawImage(im,r.x+12,r.y+6,96,139);
+      drawCharImage(ch,r.x+12,r.y+6,96,139,true);
       ctx.fillStyle=COLORS[ch.color].main;
       ctx.beginPath();ctx.arc(r.x+r.w-20,r.y+20,11,0,Math.PI*2);ctx.fill();
       ctx.strokeStyle='rgba(255,255,255,.85)';ctx.lineWidth=2;ctx.stroke();
@@ -5304,7 +5343,7 @@
     amount*=1+mobDebuffPct('taken'); // mob debuff: damage taken up
     // Masamune: ALL damage taken this turn is nullified and
     // immediately reflected to the attacker for the same amount
-    // (x1.5 on a 5-piece safe; no multiplier otherwise), one
+    // (no multiplier), one
     // enemy attack at a time. Mirror-reflected damage reflects
     // back to the mirror (damagePart does not re-reflect from
     // the mirror itself, so this cannot loop).
@@ -5501,18 +5540,19 @@
         popup(360,300,'追撃','#d8b4fe');
         aliveParts().forEach(k=>damagePart(k,allyDmg(1000*mult*affinity('purple',BOSS.color),true),'必殺技','purple'));
       }else if(ch.id==='genpaku'){
-        // (1000 + 15% of missing HP, floored) x mult heal. E.g.
-        // 15000 missing and mult 3.0 -> (1000+2250)x3 = 9750 heal
+        // (1500 + 20% of missing HP, floored) x mult heal. E.g.
+        // 15000 missing and mult 3.0 -> (1500+3000)x3 = 13500 heal
         // (capped at max HP).
-        const heal=allyHeal((1000+Math.floor(Math.max(0,allyMax-allyHP)*0.15))*mult);
+        const heal=allyHeal((1500+Math.floor(Math.max(0,allyMax-allyHP)*0.2))*mult);
         allyHP=Math.min(allyMax,allyHP+heal);
         log(`杉田玄白 必殺技！味方HP${Math.round(heal)}回復（${Math.round(allyHP)}）`);
         popup(360,300,'+'+Math.round(heal),'#86efac');
       }else if(ch.id==='masamune'){
-        // Reflect all damage taken this turn (see allyDamage);
-        // x1.5 reflected damage on a 5-piece safe, no multiplier.
-        masamuneGuard={factor:n>=5?1.5:1};
-        log(`伊達政宗 必殺技！このターン受けるダメージを全て反射${n>=5?'（1.5倍）':''}`);
+        // Reflect all damage taken this turn (see allyDamage),
+        // same amount, no multiplier (the x1.5 on a 5-piece safe
+        // was removed in the 2026-12-29 balance pass).
+        masamuneGuard={factor:1};
+        log('伊達政宗 必殺技！このターン受けるダメージを全て反射');
         popup(360,300,'反射の構え','#93c5fd');
       }else if(ch.id==='ieyasu'){
         // From next turn start: floor(mult) turns of 1000 x mult
@@ -5529,11 +5569,11 @@
         log(`二宮金次郎 必殺技！味方全体攻撃1.2倍（このターン）＋味方HP${Math.round(heal)}回復`);
         popup(360,300,'攻撃アップ +'+Math.round(heal),'#fde68a');
       }else if(ch.id==='hanzo'){
-        // Single target 1000 x mult + delay floor(mult) turns.
+        // Single target 1500 x mult + delay floor(mult) turns.
         const key=currentTarget(),delay=Math.floor(mult);
         log(`服部半蔵 必殺技！ターゲット単体に闇ダメージ＋行動を${delay}ターン遅延`);
         popup(360,300,'遅延','#d8b4fe');
-        damagePart(key,allyDmg(1000*mult*affinity('purple',BOSS.color),true),'必殺技','purple');
+        damagePart(key,allyDmg(1500*mult*affinity('purple',BOSS.color),true),'必殺技','purple');
         if(parts[key]&&parts[key].hp>0&&typeof parts[key].count==='number')parts[key].count+=delay;
       }else if(ch.id==='musashi'||ch.id==='hokusai'){
         // Hidden: the fewer pieces are safe, the stronger it gets.
@@ -5546,7 +5586,7 @@
         if(ch.id==='musashi'){
           log('宮本武蔵 必殺技！ターゲット単体に火ダメージ2回');
           let key=currentTarget();
-          damagePart(key,allyDmg(1000*effMult*affinity('red',BOSS.color),true),'必殺技','red');
+          damagePart(key,allyDmg(1200*effMult*affinity('red',BOSS.color),true),'必殺技','red');
           await sleep(380);
           if(runId!==battleRunId)return;
           if(!isVictory()&&allyHP>0){
@@ -5555,11 +5595,11 @@
               if(alive.length)key=alive.reduce((a,k)=>parts[k].hp>parts[a].hp?k:a,alive[0]);
             }
             if(parts[key]&&parts[key].hp>0)
-              damagePart(key,allyDmg(1000*effMult*affinity('red',BOSS.color),true),'必殺技','red');
+              damagePart(key,allyDmg(1200*effMult*affinity('red',BOSS.color),true),'必殺技','red');
           }
         }else{
           log('葛飾北斎 必殺技！全部位に木の大ダメージ');
-          aliveParts().forEach(k=>damagePart(k,allyDmg(1000*effMult*affinity('green',BOSS.color),true),'必殺技','green'));
+          aliveParts().forEach(k=>damagePart(k,allyDmg(1200*effMult*affinity('green',BOSS.color),true),'必殺技','green'));
         }
       }else if(ch.id==='okita'){
         // Own attack x1.5 through next turn (separate from the
@@ -5595,12 +5635,12 @@
           popup(360,300,'バリア +'+Math.round(gain),'#d8b4fe');
         }
       }else if(ch.id==='keiji'){
-        // All parts 1500 x mult; 4+ safe also delays every enemy
-        // part by 1 turn (same shape as Seimei's delay).
-        const delay=n>=4?1:0;
+        // All parts 1200 x mult; a 5-piece safe also delays every
+        // enemy part by 1 turn (same shape as Seimei's delay).
+        const delay=n>=5?1:0;
         log(`前田慶次 必殺技！全部位に火ダメージ${delay?'＋敵全体1ターン遅延':''}`);
         if(delay>0)popup(360,300,'遅延','#fca5a5');
-        aliveParts().forEach(k=>damagePart(k,allyDmg(1500*mult*affinity('red',BOSS.color),true),'必殺技','red'));
+        aliveParts().forEach(k=>damagePart(k,allyDmg(1200*mult*affinity('red',BOSS.color),true),'必殺技','red'));
         if(delay>0){
           aliveParts().forEach(k=>{if(typeof parts[k].count==='number')parts[k].count+=delay;});
         }
