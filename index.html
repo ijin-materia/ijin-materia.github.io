@@ -220,9 +220,9 @@
   // double (chaos 4, hell chaos 10). The reward is claimed
   // once, when the whole quest is cleared (areaclear), never for
   // an intermediate fight. Endless mode instead pays out on
-  // defeat, by the stages cleared: clearing every 5th stage
-  // banks 1 orb, paid out on defeat (4 or fewer clears grant 0,
-  // losing on stage 6 after 5 clears grants 1, losing after 10
+  // defeat, by the stages cleared: clearing every 3rd stage
+  // banks 1 orb, paid out on defeat (2 or fewer clears grant 0,
+  // losing on stage 4 after 3 clears grants 1, losing after 6
   // clears grants 2, and so on; multi doubles it). rushStage is
   // the 0-based fight being lost, so clears = rushStage.
   let questReward=null; // {kind:'stage'|'rush'|'chaos'|'hell'|'endless',isMulti,claimed,amount}
@@ -235,7 +235,7 @@
     // other quest must not grant the clear reward.
     if(screen==='defeat'&&questReward.kind!=='endless')return 0;
     const base=questReward.kind==='hell'?5:questReward.kind==='chaos'?2:
-      questReward.kind==='endless'?Math.floor(rushStage/5):1;
+      questReward.kind==='endless'?Math.floor(rushStage/3):1;
     const amount=base*(questReward.isMulti?2:1);
     questReward.claimed=true;questReward.amount=amount;
     gachaBalls+=amount;saveGachaBalls();
@@ -405,15 +405,15 @@
   let bossRush=false; // boss-rush mode: 5 bosses solo, gimmicks on, HP carried
   let chaosMode=false; // chaos mode: boss rush, but fight N stacks N random gimmicks
   let hellMode=false; // hell chaos: chaos skeleton, tougher enemies, fight N stacks N+2 gimmicks
-  let endlessMode=false; // endless: random boss forever; every 5 clears enemies x1.5 and +1 gimmick
+  let endlessMode=false; // endless: random boss forever; every 3 clears enemies x1.5 and +1 gimmick
   let endlessFlanks=[]; // endless flanking mob ids, rolled once and fixed for the whole run
   let chaosGimmicks=[]; // gimmicks rolled for the current chaos fight (re-rolled every fight)
   let chaosOrder=[]; // chaos boss order: the 5 bosses shuffled, each color once
   let rushStage=0; // boss-rush / chaos fight index 0..4 (endless: unbounded; the boss itself is stageIdx)
-  // Endless scaling: stages 1-5 at x1 with 1 gimmick, 6-10 at
-  // x1.5 with 2, 11-15 at x1.5^2 with 3, ... (gimmicks cap at
+  // Endless scaling: stages 1-3 at x1 with 1 gimmick, 4-6 at
+  // x1.5 with 2, 7-9 at x1.5^2 with 3, ... (gimmicks cap at
   // the nine types; strength keeps compounding without a cap).
-  function endlessTier(){return Math.floor(rushStage/5);}
+  function endlessTier(){return Math.floor(rushStage/3);}
   function endlessMult(){return endlessMode?Math.pow(1.5,endlessTier()):1;}
   function endlessGimmickCount(){return Math.min(GIMMICK_TYPES.length,1+endlessTier());}
   // Enemy attack multiplier for boss-part damage formulas.
@@ -1639,6 +1639,25 @@
       }
     });
   }
+  // Pieces that have fallen completely off screen are deleted
+  // for good (2026-12-29): stacking below the screen used to let
+  // pieces drift back into view (water buoyancy, vine pushes,
+  // wedged stacks under a base). Once every part of a released
+  // piece is past the bottom or side edge it is removed from
+  // the world and flagged gone (plugin.burned, the existing
+  // gone flag: no drawing, no judgement, synced in snapshots),
+  // so nothing can bring it back. Pieces still partly visible
+  // are untouched, however low they hang.
+  function removeOffscreenPieces(){
+    if(!world)return;
+    pieces.forEach(b=>{
+      if(!b.plugin.released||b.plugin.burned||b.isStatic)return;
+      if(b.bounds.min.y>H||b.bounds.max.x<0||b.bounds.min.x>W){
+        b.plugin.burned=true;
+        Composite.remove(world,b);
+      }
+    });
+  }
   // Wind gimmick: every release blows one gust (windGust frames)
   // in the previewed direction. The force is strong enough to
   // roll a ball resting on flat ground and to topple unstable
@@ -1757,7 +1776,7 @@
     }else{
       BOSS=JSON.parse(JSON.stringify(boss));
       // Hell chaos: boss parts (body included) have double HP.
-      // Endless: HP scales with the tier (x1.5 every 5 clears).
+      // Endless: HP scales with the tier (x1.5 every 3 clears).
       if(hellMode)Object.values(BOSS.parts).forEach(p=>{p.hp*=2;p.max*=2;});
       else if(endlessMode)Object.values(BOSS.parts).forEach(p=>{p.hp=Math.round(p.hp*endlessMult());p.max=p.hp;});
       else if(!bossRush)Object.values(BOSS.parts).forEach(p=>{p.hp=Math.round(p.hp*STAGE_DIFF[area]);p.max=p.hp;});
@@ -1843,7 +1862,7 @@
     // Endless (2026-12-29): a random boss every stage, forever.
     // The two flanking mobs are rolled once here and stay fixed
     // for the whole run; gimmicks start at 1 random and gain +1
-    // every 5 clears while all enemies grow x1.5 (cumulative).
+    // every 3 clears while all enemies grow x1.5 (cumulative).
     // Ally HP (and barrier/SP) carry through, like boss rush.
     // The reward is paid on defeat (see claimQuestReward).
     bossRush=true;chaosMode=true;hellMode=false;endlessMode=true;chaosOrder=[];
@@ -3267,43 +3286,62 @@
     kinjiro:[1.49,0,0],        // a bit larger again, top unchanged
     hanzo:[1.08,-24,-28]       // a bit larger, top a little up, a little left
   };
-  function drawHomeChar(){
-    const ch=PARTY_BY_ID[homeCharId];
-    if(!ch)return;
-    const ax=HOME_CHAR_ALPHA_X[ch.id]||[0,1];
+  // Main-menu draw rectangle (720x1280) for a character: face
+  // size unified against Nobunaga, loli characters a little
+  // lower, plus the approved per-character adjustments and the
+  // batch 4/5 preview placements. The gacha reveal reuses this
+  // rectangle scaled down, so summoned characters come out the
+  // same relative size as on the main menu instead of every
+  // artwork being squeezed into one fixed box (which made
+  // characters whose art sits small in its canvas, batch 5 in
+  // particular, appear far smaller than the rest).
+  function homeCharRect(id){
+    const ax=HOME_CHAR_ALPHA_X[id]||[0,1];
+    const b4=HOME_CHAR_BATCH4[id]||HOME_CHAR_BATCH5[id];
+    if(b4)return{x:b4[1],y:b4[2],w:b4[0],h:b4[0]*360/248};
     let w,y;
-    const b4=HOME_CHAR_BATCH4[ch.id]||HOME_CHAR_BATCH5[ch.id];
-    if(b4){
-      w=b4[0];y=b4[2];
-      const h=w*360/248,x=b4[1];
-      ensureHomeHiRes(ch.id);
-      const im=(homeHiResId===ch.id&&homeHiResImg&&homeHiResImg.complete&&homeHiResImg.naturalWidth)
-        ?homeHiResImg:IMGS[ch.id+'Full'];
-      if(im&&im.complete&&im.naturalWidth)ctx.drawImage(im,x,y,w,h);
-      return;
-    }
-    if(ch.id==='himiko'){
+    if(id==='himiko'){
       w=(W+HOME_CHAR.overflow*2)/(ax[1]-ax[0]);
       const alphaTop=(1/360)*(w*360/248);
       y=(HOME_CHAR.top+alphaTop)/2-alphaTop;
     }else{
-      const face=HOME_CHAR_FACE[ch.id]||HOME_CHAR_FACE.nobunaga;
+      const face=HOME_CHAR_FACE[id]||HOME_CHAR_FACE.nobunaga;
       const baseAx=HOME_CHAR_ALPHA_X.nobunaga;
       const baseW=(W+HOME_CHAR.overflow*2)/(baseAx[1]-baseAx[0]);
       w=baseW*HOME_CHAR_FACE.nobunaga[0]/face[0];
       y=HOME_CHAR_FACE_CY+(face[2]?HOME_CHAR_LOLI_DY:0)-face[1]*(w*360/248);
     }
-    const adj=HOME_CHAR_ADJUST[ch.id]||[1,0,0];
+    const adj=HOME_CHAR_ADJUST[id]||[1,0,0];
     w*=adj[0];
     y+=adj[2];
     const h=w*360/248;
     const x=W/2-(ax[0]+ax[1])/2*w+adj[1];
+    return{x,y,w,h};
+  }
+  function drawHomeChar(){
+    const ch=PARTY_BY_ID[homeCharId];
+    if(!ch)return;
+    const r=homeCharRect(ch.id);
     ensureHomeHiRes(ch.id);
     const im=(homeHiResId===ch.id&&homeHiResImg&&homeHiResImg.complete&&homeHiResImg.naturalWidth)
       ?homeHiResImg:IMGS[ch.id+'Full'];
     if(im&&im.complete&&im.naturalWidth){
-      ctx.drawImage(im,x,y,w,h);
+      ctx.drawImage(im,r.x,r.y,r.w,r.h);
     }
+  }
+  // Gacha reveal rectangle: the main-menu rectangle scaled by
+  // GACHA_CHAR_SCALE around the screen center, with the home
+  // face line (y=335) landing at y=175+335*scale. Loli
+  // characters keep their lower main-menu position. ease is
+  // the reveal rise/grow animation (0..1).
+  const GACHA_CHAR_SCALE=0.31,GACHA_CHAR_TOP=175;
+  function gachaCharRect(id,ease){
+    const r=homeCharRect(id);
+    const x0=W/2+(r.x-W/2)*GACHA_CHAR_SCALE;
+    const y0=GACHA_CHAR_TOP+r.y*GACHA_CHAR_SCALE;
+    const w0=r.w*GACHA_CHAR_SCALE,h0=r.h*GACHA_CHAR_SCALE;
+    const g=0.92+0.08*ease;
+    return{x:W/2+(x0-W/2)*g,y:300+(y0-300)*g+(1-ease)*36,w:w0*g,h:h0*g};
   }
   // Favorite selection: tap a character to fix it as the home center
   // character, or ランダム to go back to a random pick.
@@ -4885,15 +4923,20 @@
       halo.addColorStop(0,color.main+'66');halo.addColorStop(1,color.main+'00');
       ctx.fillStyle=halo;ctx.fillRect(W/2-340,110,680,700);
       drawGachaSparkles(W/2,452,280,now,0.45+0.55*ease);
-      const chH=470* (0.92+0.08*ease),chW=chH*248/360;
-      const chY=212+(1-ease)*36;
+      // Same relative size as the main menu (see homeCharRect),
+      // clipped to the stage area above the name plate so long
+      // hair/effects do not spill over the text below.
+      const chr=gachaCharRect(result.id,ease);
       ctx.fillStyle='rgba(2,6,23,.4)';
-      ctx.beginPath();ctx.ellipse(W/2,chY+chH+8,chW*0.34,15,0,0,Math.PI*2);ctx.fill();
-      const im=IMGS[result.id+'Full'];
+      ctx.beginPath();ctx.ellipse(W/2,690,Math.min(190,chr.w*0.34),15,0,0,Math.PI*2);ctx.fill();
+      ensureHomeHiRes(result.id);
+      const im=(homeHiResId===result.id&&homeHiResImg&&homeHiResImg.complete&&homeHiResImg.naturalWidth)
+        ?homeHiResImg:IMGS[result.id+'Full'];
       if(im&&im.complete&&im.naturalWidth){
         ctx.save();ctx.globalAlpha=0.25+0.75*ease;
+        ctx.beginPath();ctx.rect(P.x+8,196,P.w-16,700-196);ctx.clip();
         ctx.shadowColor=color.main;ctx.shadowBlur=34*ease;
-        ctx.drawImage(im,W/2-chW/2,chY,chW,chH);
+        ctx.drawImage(im,chr.x,chr.y,chr.w,chr.h);
         ctx.restore();
       }
       // NEW badge
@@ -6042,6 +6085,7 @@
         netRandomDrop();
     }
     while(acc>=step){
+      removeOffscreenPieces(); // before buoyancy/vines can lift a gone piece back
       if(dragging&&dragTarget){
         Body.setPosition(dragging,dragTarget);
         Body.setAngle(dragging,dragAngle);
@@ -6178,9 +6222,7 @@
       if(redFlash>0)redFlash=Math.max(0,redFlash-.02);
       Object.keys(partFlash).forEach(k=>{if(partFlash[k]>0)partFlash[k]--;});
       Engine.update(engine,step);
-      pieces.forEach(b=>{
-        if(b.plugin.released&&!b.isStatic&&b.position.y>1400){Body.setStatic(b,true);setSensor(b,true);}
-      });
+      removeOffscreenPieces(); // fully off screen = gone, never returns
       if(phase==='countdown'){
         countdown-=step/1000;
         if(countdown<=0)resolveTurn().catch(err=>{if(err!==BATTLE_ABORT)throw err;});
