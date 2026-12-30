@@ -3445,7 +3445,6 @@
       ctx.fillText(ch.label,x,y+46);
       ctx.textAlign='left';
     });
-    drawBattleSkillPopup(); // over the board top, under the tapped ball
     // damage popups live in enemy-area coordinates so they scale and
     // slide together with the boss during the zoom
     ctx.restore();
@@ -3533,9 +3532,11 @@
   // Battle special-move popup (2026-12-30): tapping one of the five
   // party balls shows that character's short summary (same lines and
   // styling as the party-select popup) centered directly below the
-  // ball, under its name label. Tapping anywhere else closes it (the
-  // tap still does its normal job); tapping another ball switches,
-  // tapping the same ball again only closes.
+  // ball, under its name label. Drawn last in draw() so it sits in
+  // front of the board (drawing it inside drawTop put it behind the
+  // board, which is painted afterwards). Tapping anywhere else
+  // closes it and that tap grabs nothing; tapping another ball
+  // switches, tapping the same ball again only closes.
   function battlePartyBallAt(p){
     for(let i=0;i<PARTY.length;i++){
       const x=PARTY_X0+i*PARTY_DX,y=PARTY_Y+allySlide();
@@ -3554,8 +3555,8 @@
     // While the ally row is slid down for the enemy zoom there is no
     // room below, so the popup goes above the ball instead of
     // running off the bottom of the screen.
-    let y=PARTY_Y+58;
-    if(y+h+allySlide()>H-6)y=PARTY_Y-PARTY_R-h-10;
+    let y=PARTY_Y+58+allySlide();
+    if(y+h>H-6)y=PARTY_Y+allySlide()-PARTY_R-h-10;
     const x=cx-w/2;
     ctx.save();
     ctx.fillStyle='rgba(2,6,23,.93)';ctx.strokeStyle='#d4af37';ctx.lineWidth=2;
@@ -6361,6 +6362,7 @@
     }
     drawNetOverlay();
     drawGiveUp();
+    drawBattleSkillPopup(); // frontmost: after board, pieces and overlays
     ctx.restore();
     ctx.restore();
     if(redFlash>0){
@@ -7093,6 +7095,7 @@
       if(netWs){if(!netQuestActive)netReturnToQuestSelect();e.preventDefault();return;}
       toHome();e.preventDefault();return;}
     const p=pointerPos(e);
+    let popupWasOpen=false;
     if(screen==='battle'){
       const inRect=r=>p.x>=r.x&&p.x<=r.x+r.w&&p.y>=r.y&&p.y<=r.y+r.h;
     if(giveUpConfirm){
@@ -7113,8 +7116,11 @@
         if(giveUpAvailable()){if(dragging)cancelDrag();giveUpConfirm=true;}
         e.preventDefault();return;
       }
-      // Any other tap closes the popup, then falls through so the
-      // tap still does its normal job (target change, piece drag).
+      // Any other tap closes the popup. That tap must not grab a
+      // block / special ball / SP ball (popupWasOpen blocks the grab
+      // below); target change still works. Spectators reach this too,
+      // so their local popup closes the same way.
+      if(battleSkillPopupIdx>=0)popupWasOpen=true;
       battleSkillPopupIdx=-1;
     }
     if(netQuestActive&&!netAuthority){e.preventDefault();return;} // spectating: no input
@@ -7125,6 +7131,7 @@
         e.preventDefault();return;
       }
     }
+    if(popupWasOpen){e.preventDefault();return;} // closing tap grabs nothing
     if(phase!=='play'||placedCount>=5||performance.now()<lockUntil)return;
     let body=null,best=130;
     pieces.forEach(b=>{
