@@ -118,27 +118,27 @@
     nobunaga:['敵単体ダメージ'],
     hideyoshi:['号令','+敵全体ダメージ'],
     genpaku:['回復'],
-    ryoma:['ランダム複数','敵単体ダメージ'],
+    ryoma:['ランダム複数回','敵単体ダメージ'],
     kenshin:['敵全体ダメージ','+敵全体弱化'],
-    masamune:['反射'],
+    masamune:['被ダメージ半減','+反射'],
     shotoku:['回復'],
     saigo:['バリア','+敵単体ダメージ'],
-    ieyasu:['継続回復','+継続全体硬化'],
+    ieyasu:['継続回復','+被ダメージ半減'],
     himiko:['バリア'],
     yamato_takeru:['敵単体ダメージ'],
     kinjiro:['号令','+回復'],
     seimei:['敵全体遅延'],
-    yoritomo:['敵全体ダメージ','+敵全体追撃'],
+    yoritomo:['敵単体ダメージ','+敵全体ダメージ'],
     hanzo:['敵単体ダメージ','+敵単体遅延'],
-    musashi:['二回連続','敵単体ダメージ'],
-    okita:['強化','+敵単体ダメージ'],
+    musashi:['2回連続','敵単体ダメージ'],
+    okita:['自己強化','+敵単体ダメージ'],
     hokusai:['敵全体ダメージ'],
     komachi:['バリア','+継続回復'],
-    amakusa:['自傷','バリア'],
+    amakusa:['自傷','+バリア'],
     keiji:['敵全体ダメージ','+敵全体遅延'],
     noguchi:['回復','+デバフ解除'],
     shingen:['号令','+被ダメージ半減'],
-    gennai:['敵全体ダメージ','+敵単体麻痺'],
+    gennai:['敵全体ダメージ','+麻痺'],
     masakado:['敵単体反撃','+敵全体反撃']
   };
   function loadOwnedCharIds(){
@@ -391,6 +391,7 @@
   let battleSkillPopupIdx=-1; // party index whose special-move popup is shown in battle (-1 = none)
   const MULT=[0,1.0,1.2,1.5,2.0,3.0];
   const fmtMult=v=>v.toFixed(2).replace(/0$/,''); // 4.5 / 2.25 / 1.0
+  const fmtPct=v=>Math.round(v*100)+'%'; // multiplier as percent: 100% / 150% / 225%
   // Shape kinds are drawn uniformly. A kind with large/small variants
   // still counts as one kind; the variant is then chosen 50/50.
   const SHAPE_KINDS=[['circle'],['semicircle'],['lshapeL','lshapeS'],['tshape'],
@@ -448,16 +449,25 @@
   let turnAtkMult=1; // Hideyoshi/Kinjiro: party attack x1.2, this turn only
   let enemyDownTurns=0; // Kenshin: enemy attack damage x0.5, this turn + next
   let yoritomoFollow=null; // Yoritomo: {fresh} follow-up hit next turn
-  let masamuneGuard=null; // Masamune: {factor} reflect all damage this turn
+  let masamuneGuard=null; // Masamune: {mode:'half'|'nullify',factor} reflect this turn
   let shingenHalf=false; // Shingen: damage taken halved this turn
   let masakadoCounter=null; // Masakado: {mult,total} damage taken this turn
-  let gennaiParalysis=null; // Gennai: {key,left} enemy phases the part cannot act
-  let ieyasuPending=null; // Ieyasu: {heal,left} ticks at next turn starts
+  let gennaiParalysis=null; // legacy snapshot field; paralysis now lives in paralyzedKeys
+  let paralyzedKeys=[]; // paralysis: the part's next action is negated, then it clears
+  let partyMultBuff=1; // Ieyasu (dedicated item): x1.1 per active heal effect
+  let turnNormalAtkBonus=0; // Yoritomo (dedicated item): normal-attack power up, this turn
+  let gimmickOffNext=false; // Seimei (dedicated item): all gimmicks off next turn
+  let gimmickOffActive=false; // ...and whether that off-turn is the current one
+  let ieyasuPendings=[]; // Ieyasu: [{heal,left,buff,buffActive}] ticks at next turn starts
   let ieyasuHalf=false; // Ieyasu: all damage taken halved this turn
   let okitaBuffTurns=0; // Okita: own attack x1.5, activation turn + next turn
   let okitaBuffFactor=1.5; // 1.8 with his dedicated item
   let enemyDownFactor=0.5; // Kenshin: enemy attack factor (0.4 with 行人包)
   let komachiPending=null; // Komachi: {heal,left} ticks at next turn starts
+  let komachiSpNext=false; // Komachi (dedicated item, 5 safe): one of next turn's five blocks becomes an SP ball
+  let shingenCounter=null; // Shingen (dedicated item): {total} damage actually taken this turn -> barrier at next turn start
+  let noguchiGimmickOffNext=[]; // Noguchi (dedicated item): gimmick names disabled next turn
+  let noguchiGimmickOffActive=[]; // ...and whether that off-turn is the current one
   // Mob debuffs (2026-12-29): applied when a mob attacks, so they
   // bite from the NEXT ally turn. Entries {kind,pct,left,fresh}:
   // kind atk=party attack down, heal=healing down,
@@ -488,16 +498,30 @@
     mobDebuffs=mobDebuffs.filter(d=>d.left>0);
   }
   function allyDmg(x,isSpecial){
-    let v=x*turnAtkMult*(1-mobDebuffPct('atk'));
+    // 号令 (turnAtkMult) raises the party multiplier itself, so it
+    // applies to special-move damage/healing/barrier alike, the
+    // user's own included; partyMultBuff is Ieyasu's x1.1-per-effect one.
+    let v=x*turnAtkMult*partyMultBuff*(1-mobDebuffPct('atk'));
     if(isSpecial)v*=1-mobDebuffPct('special');
     return v;
   }
-  function allyHeal(x){return x*(1-mobDebuffPct('heal'));}
+  function allyHeal(x){return x*turnAtkMult*partyMultBuff*(1-mobDebuffPct('heal'));}
+  function multBuff(){return turnAtkMult*partyMultBuff;}
+  // Each dedicated-item Ieyasu effect contributes one x1.1 while
+  // its heal turns are running; it drops out at the end of the
+  // turn its heal turns finish (removed at the next turn setup),
+  // so stacked effects overlap temporarily and expire separately.
+  function updatePartyMultBuff(){
+    partyMultBuff=Math.pow(1.1,ieyasuPendings.filter(e=>e.buff&&e.buffActive).length);
+  }
   function clearBattleBuffs(){
     turnAtkMult=1;enemyDownTurns=0;enemyDownFactor=0.5;yoritomoFollow=null;
-    masamuneGuard=null;ieyasuPending=null;ieyasuHalf=false;
-    okitaBuffTurns=0;okitaBuffFactor=1.5;komachiPending=null;
+    masamuneGuard=null;ieyasuPendings=[];ieyasuHalf=false;
+    okitaBuffTurns=0;okitaBuffFactor=1.5;komachiPending=null;komachiSpNext=false;
+    shingenCounter=null;noguchiGimmickOffNext=[];noguchiGimmickOffActive=[];
     shingenHalf=false;masakadoCounter=null;gennaiParalysis=null;
+    paralyzedKeys=[];partyMultBuff=1;turnNormalAtkBonus=0;
+    gimmickOffNext=false;gimmickOffActive=false;
     mobDebuffs=[];
   }
     let parts=null,target='chest';
@@ -801,6 +825,68 @@
       return ch;
     });
   }
+  // Duplicate characters are judged only on the 5 characters shown
+  // on the multi formation screen (never inside a guest's party).
+  function multiDisplayedIds(){
+    syncMultiParticipantParties();
+    const owners=multiCharacterOwners(multiParticipantNames().length);
+    const used={};
+    return owners.map(owner=>{
+      const slot=used[owner]||0;used[owner]=slot+1;
+      const ids=multiParticipantPartyIds[owner-1]||defaultPartyIds();
+      return ids[slot];
+    });
+  }
+  function hasDuplicateIds(ids){
+    return Array.isArray(ids)&&new Set(ids).size!==ids.length;
+  }
+  function multiDuplicateError(){
+    multiMsg='編成が被っています。開始できません';
+    multiMsgUntil=performance.now()+3600;
+    questConfirm=null;
+    return false;
+  }
+  let multiStartCheckToken=0;
+  // Post-start re-check: a join/leave landing just before the start
+  // can change the displayed 5 after the host's pre-check passed.
+  // If a duplicate shows up right after starting, treat the quest
+  // as never started: error log and back to the formation screen.
+  function abortMultiDuplicateStart(q){
+    multiStartCheckToken++;
+    battleRunId++;
+    bossRush=false;chaosMode=false;hellMode=false;endlessMode=false;
+    dailyMode=false;dailyBossAreas=[];dailyGimmicks=[];
+    endlessFlanks=[];chaosGimmicks=[];chaosOrder=[];
+    if(cutinFinish)cutinFinish();
+    if(netWs&&netQuestActive&&netAuthority){
+      // Return the room to the lobby through the existing questEnd
+      // route; the duplicateAbort flag tells guests to land back
+      // on the formation screen with the error instead of defeat.
+      const state=netCaptureSnapshot(false);
+      state.screen='home';state.duplicateAbort=true;
+      netSend({type:'questEnd',turnSeq:netTurnSeq,state,outcome:'defeat'});
+    }
+    netQuestActive=false;netPhase='lobby';netAuthority=false;
+    netStageClearAuthority=false;netDeadline=0;
+    screen='home';phase='play';dragging=null;topZoom=0;topZoomAnim=null;
+    stageSelectOpen=true;multiOpen=false;multiParticipantsOpen=false;
+    if(q)multiFormation=q;
+    questConfirm=null;soloQuest=null;partySelectOpen=false;
+    partyDraftIds=null;questReward=null;giveUpConfirm=false;
+    refreshParty();syncMultiParticipantParties();
+    multiDuplicateError();
+    if(multiRole==='host'&&netWs&&multiFormation)
+      setTimeout(()=>{if(multiFormation)setMultiFormationAsHost(multiFormation);},400);
+  }
+  function scheduleMultiDuplicateRecheck(q){
+    const token=++multiStartCheckToken;
+    [250,750,1500,2500,4000].forEach(ms=>setTimeout(()=>{
+      if(token!==multiStartCheckToken)return;
+      if(screen!=='battle'||!multiFormation)return;
+      if(hasDuplicateIds(multiDisplayedIds())||hasDuplicateIds(PARTY.map(ch=>ch.id)))
+        abortMultiDuplicateStart(q);
+    },ms));
+  }
   function multiShareCheckError(){
     multiMsg='編成データが一致しません。開始できません';
     multiMsgUntil=performance.now()+3600;
@@ -815,6 +901,12 @@
     // start (never complement with defaults or local guesses).
     const expected=multiExpectedMembers();
     if(!expected||expected.some(ch=>!ch))return multiShareCheckError();
+    // Pre-start duplicate check on the displayed 5 (and on the ids
+    // the host sent, for guests receiving a lagged start).
+    if(hasDuplicateIds(multiDisplayedIds())||
+       hasDuplicateIds(expected.map(ch=>ch.id))||
+       (Array.isArray(characterIds)&&hasDuplicateIds(characterIds)))
+      return multiDuplicateError();
     let chars=expected;
     if(characterIds!==undefined&&characterIds!==null){
       const levels=opts&&opts.characterEnhance;
@@ -844,6 +936,13 @@
     else if(q.kind==='chaos')startChaos(true);
     else if(q.kind==='hell')startChaos(true,true);
     else resetGame(q.area,true);
+    // Immediate post-start re-check, then a few lagged re-checks.
+    if(hasDuplicateIds(multiDisplayedIds())||
+       hasDuplicateIds(PARTY.map(ch=>ch.id))){
+      abortMultiDuplicateStart(q);
+      return false;
+    }
+    scheduleMultiDuplicateRecheck(q);
     return true;
   }
   let menuMsg='',menuMsgUntil=0;
@@ -1355,9 +1454,12 @@
     scalePiece(body,clamped/cur);
     body.plugin.scale=clamped;
   }
+  let ballCycleIdx=2; // next party index to draw into NEXT
   function initBalls(){
-    const idx=PARTY.map((p,i)=>i).sort(()=>Math.random()-.5);
-    ballState={current:[idx[0],idx[1]],next:[idx[2],idx[3]]};
+    // Party-order cycle 12,34,51,23,45,12... startTurn's
+    // replenishBalls() swaps NEXT in, so seed NEXT with 1,2.
+    ballState={current:[null,null],next:[0,1]};
+    ballCycleIdx=2;
   }
   function setupWorld(){
     engine=Engine.create({enableSleeping:true,positionIterations:10,velocityIterations:8,constraintIterations:4});
@@ -1434,12 +1536,16 @@
   const BALL_SPOTS=[[668,830],[668,920]];
   const SP_SPOT=[668,1010]; // third slot, same column/spacing/shrink as the special balls
   function replenishBalls(){
-    // Every turn starts by swapping in the two NEXT balls, whether the
-    // previous balls were used or not, then drawing two fresh NEXT balls.
+    // Balls come out in fixed party order, cycling 12,34,51,23,45,
+    // 12... Every turn swaps in the two NEXT balls, whether the
+    // previous balls were used or not, then fills NEXT with the
+    // following two in the cycle.
+    if(!ballState||!Array.isArray(ballState.next)||ballState.next.length<2)initBalls();
     ballState.current=[...ballState.next];
     ballState.next=[];
     while(ballState.next.length<2){
-      ballState.next.push(randomBallIndex([...ballState.current,...ballState.next]));
+      ballState.next.push(ballCycleIdx%PARTY.length);
+      ballCycleIdx=(ballCycleIdx+1)%PARTY.length;
     }
   }
   const GIMMICK_TYPES=['fire','water','wood','light','dark','ice','rainbow','wind','heat'];
@@ -1497,6 +1603,8 @@
     vineBodies=[];
   }
   function hasGimmick(name){
+    if(gimmickOffActive)return false; // Seimei dedicated item: next turn, all off
+    if(noguchiGimmickOffActive.includes(name))return false; // Noguchi dedicated item
     if(gimmicksAllDisabled())return false;
     if(dailyMode){
       if(!dailyGimmicks.includes(name))return false;
@@ -2028,6 +2136,14 @@
     // delayed/paralyzed and could not grant it, reflection lapses.
     reflectActive=!!reflectNext&&!!(partById('mirror')&&partById('mirror').hp>0);
     reflectNext=false;
+    gimmickOffActive=gimmickOffNext;gimmickOffNext=false;
+    noguchiGimmickOffActive=noguchiGimmickOffNext;noguchiGimmickOffNext=[];
+    if(shingenCounter&&shingenCounter.total>0){
+      barrier+=shingenCounter.total;
+      log(`武田信玄 バリア${Math.round(shingenCounter.total)}展開（残り${Math.round(barrier)}）`);
+      popup(360,430,'バリア +'+Math.round(shingenCounter.total),'#86efac');
+    }
+    shingenCounter=null;
     replenishBalls();
     // Dark gimmick: x3 gravity is back at the start of every turn
     // (releasing a yellow piece only lifts it for that turn), unless
@@ -2040,13 +2156,25 @@
     // damage taken that turn. Pending is cleared on encounter setup,
     // so this only ticks on turns following the activation turn.
     ieyasuHalf=false;
-    if(ieyasuPending&&ieyasuPending.left>0){
-      const heal=allyHeal(ieyasuPending.heal);
-      allyHP=Math.min(allyMax,allyHP+heal);
-      ieyasuPending.left--;ieyasuHalf=true;
-      if(ieyasuPending.left<=0)ieyasuPending=null;
-      log(`徳川家康 継続回復！味方HP${Math.round(heal)}回復＋このターンダメージ半減`);
-      popup(360,430,'+'+Math.round(heal),'#86efac');
+    // Effects whose heal turns finished last turn expire now (the
+    // end of that last heal turn), taking their x1.1 with them;
+    // stacked effects expire one by one this way.
+    ieyasuPendings=ieyasuPendings.filter(e=>e.left>0);
+    updatePartyMultBuff();
+    if(ieyasuPendings.length){
+      // All heals this turn use the multiplier as it stood before
+      // any newly starting effect adds its x1.1.
+      let healTotal=0;
+      for(const e of ieyasuPendings)healTotal+=allyHeal(e.heal);
+      allyHP=Math.min(allyMax,allyHP+healTotal);
+      for(const e of ieyasuPendings){
+        if(e.buff)e.buffActive=true;
+        e.left--;
+      }
+      updatePartyMultBuff();
+      ieyasuHalf=true;
+      log(`徳川家康 継続回復！味方HP${Math.round(healTotal)}回復＋このターンダメージ半減`);
+      popup(360,430,'+'+Math.round(healTotal),'#86efac');
     }
     if(komachiPending&&komachiPending.left>0){
       const heal=allyHeal(komachiPending.heal);
@@ -2061,7 +2189,17 @@
     // turn (so color is never fixed to a slot or a shape); shapes
     // are drawn independently per slot.
     const colors=['red','blue','green','yellow','purple'].sort(()=>Math.random()-.5);
+    // Komachi (dedicated item, 5 safe): one of the five blocks is
+    // replaced by an SP ball, without spending SP stock.
+    const komachiSpSlot=komachiSpNext?Math.floor(Math.random()*5):-1;
+    komachiSpNext=false;
     colors.forEach((c,i)=>{
+      if(i===komachiSpSlot){
+        const sp=makeSPBall(SHAPE_SPOTS[i][0],SHAPE_SPOTS[i][1]);
+        sp.plugin.komachiSP=true;
+        pieces.push(sp);
+        return;
+      }
       const shape=randomShape();
       const angle=(shape.startsWith('triangle')||shape==='pentagon')?Math.PI/2:(shape==='hexagon'?Math.PI/6:0);
       const body=makePiece(shape,c,SHAPE_SPOTS[i][0],SHAPE_SPOTS[i][1],angle);
@@ -2768,6 +2906,17 @@
       return;
     }
     if(m.type==='questEnd'){
+      if(m.state&&m.state.duplicateAbort){
+        netQuestActive=false;netPhase='lobby';netAuthority=false;
+        netStageClearAuthority=false;netDeadline=0;
+        if(Array.isArray(m.players))netSyncPlayers(m.players);
+        battleRunId++;screen='home';phase='play';dragging=null;
+        topZoom=0;topZoomAnim=null;stageSelectOpen=true;multiOpen=false;
+        questConfirm=null;questReward=null;
+        refreshParty();syncMultiParticipantParties();
+        multiDuplicateError();
+        return;
+      }
       if(m.state)netApplySnapshot(m.state,true);
       netQuestActive=false;netPhase='lobby';netAuthority=false;
       netStageClearAuthority=false;netDeadline=0;
@@ -2800,7 +2949,7 @@
       }));
     return {shape:pl.shape,color:pl.color,charId:pl.charId||null,
       partyIdx:Number.isInteger(pl.partyIdx)?pl.partyIdx:null,
-      isBall:!!pl.isBall,isSP:!!pl.isSP,released:!!pl.released,
+      isBall:!!pl.isBall,isSP:!!pl.isSP,komachiSP:!!pl.komachiSP,released:!!pl.released,
       burned:!!pl.burned,revealed:!!pl.revealed,rainbowChanged:!!pl.rainbowChanged,
       heatStage:pl.heatStage===undefined?null:pl.heatStage,
       scale:Math.max(0.1,Math.min(1,pl.scale||1)),homeScale:pl.homeScale||1,
@@ -2823,7 +2972,7 @@
       partyOwners:PARTY.map(ch=>Number.isInteger(ch.ownerIndex)
         ?[ch.ownerIndex,ch.ownerSlot||0]:null),
       allyHP,allyMax,barrier,
-      spGauge,spStock,ballState:ballState?JSON.parse(JSON.stringify(ballState)):null,
+      spGauge,spStock,ballCycleIdx,ballState:ballState?JSON.parse(JSON.stringify(ballState)):null,
       stageIdx,subStage,rushStage,bossRush,chaosMode,hellMode,endlessMode,
       dailyMode,dailyBossAreas:dailyBossAreas.slice(),dailyGimmicks:dailyGimmicks.slice(),dailyDateKey,
       endlessFlanks:endlessFlanks.slice(),
@@ -2841,13 +2990,18 @@
       vineBaseEnabled:vineBaseEnabled.slice(),
       turnAtkMult,enemyDownTurns,
       yoritomoFollow:yoritomoFollow?{fresh:!!yoritomoFollow.fresh,mult:yoritomoFollow.mult||1}:null,
-      masamuneGuard:masamuneGuard?{factor:masamuneGuard.factor}:null,
+      masamuneGuard:masamuneGuard?{mode:masamuneGuard.mode,factor:masamuneGuard.factor}:null,
+      partyMultBuff,turnNormalAtkBonus,paralyzedKeys:paralyzedKeys.slice(),
+      gimmickOffNext,gimmickOffActive,
       shingenHalf,
       masakadoCounter:masakadoCounter?{mult:masakadoCounter.mult,total:masakadoCounter.total,allRate:masakadoCounter.allRate}:null,
       gennaiParalysis:gennaiParalysis?{key:gennaiParalysis.key,left:gennaiParalysis.left}:null,
-      ieyasuPending:ieyasuPending?{heal:ieyasuPending.heal,left:ieyasuPending.left}:null,
+      ieyasuPendings:ieyasuPendings.map(e=>({heal:e.heal,left:e.left,buff:!!e.buff,buffActive:!!e.buffActive})),
       ieyasuHalf,okitaBuffTurns,okitaBuffFactor,enemyDownFactor,
       komachiPending:komachiPending?{heal:komachiPending.heal,left:komachiPending.left}:null,
+      komachiSpNext,shingenCounter:shingenCounter?{total:shingenCounter.total}:null,
+      noguchiGimmickOffNext:noguchiGimmickOffNext.slice(),
+      noguchiGimmickOffActive:noguchiGimmickOffActive.slice(),
       mobDebuffs:mobDebuffs.map(d=>({...d})),
       topZoom,multDisplay:multDisplay?{...multDisplay}:null,
       flashIdx:[...flash].map(b=>pieces.indexOf(b)).filter(i=>i>=0),
@@ -2923,7 +3077,7 @@
     }
     Body.setAngle(body,s.angle||0);
     body.plugin={color:s.color,shape:s.shape,released:!!s.released,
-      isBall:!!s.isBall,isSP:!!s.isSP,charId:s.charId||undefined,
+      isBall:!!s.isBall,isSP:!!s.isSP,komachiSP:!!s.komachiSP,charId:s.charId||undefined,
       partyIdx:Number.isInteger(s.partyIdx)?s.partyIdx:undefined,
       burned:!!s.burned,revealed:!!s.revealed,rainbowChanged:!!s.rainbowChanged,
       heatStage:(s.heatStage===null||s.heatStage===undefined)?undefined:s.heatStage,
@@ -2967,6 +3121,8 @@
     allyMax=state.allyMax;allyHP=state.allyHP;barrier=state.barrier||0;
     spGauge=state.spGauge||0;spStock=state.spStock||0;
     if(state.ballState)ballState=normalizeBallState(state.ballState)||ballState;
+    ballCycleIdx=Number.isInteger(state.ballCycleIdx)?((state.ballCycleIdx%5)+5)%5
+      :(ballState&&Number.isInteger(ballState.next[1])?(ballState.next[1]+1)%5:2);
     stageIdx=state.stageIdx;subStage=state.subStage;rushStage=state.rushStage||0;
     bossRush=!!state.bossRush;chaosMode=!!state.chaosMode;hellMode=!!state.hellMode;
     endlessMode=!!state.endlessMode;
@@ -2998,12 +3154,24 @@
     vineBaseEnabled=(state.vineBaseEnabled||[false,false]).slice();
     turnAtkMult=state.turnAtkMult||1;enemyDownTurns=state.enemyDownTurns||0;enemyDownFactor=state.enemyDownFactor||0.5;
     yoritomoFollow=state.yoritomoFollow||null;
-    masamuneGuard=state.masamuneGuard||null;
+    masamuneGuard=state.masamuneGuard
+      ?{mode:state.masamuneGuard.mode||'nullify',factor:state.masamuneGuard.factor}:null;
+    partyMultBuff=state.partyMultBuff||1;
+    turnNormalAtkBonus=state.turnNormalAtkBonus||0;
+    paralyzedKeys=Array.isArray(state.paralyzedKeys)?state.paralyzedKeys.slice()
+      :(state.gennaiParalysis&&state.gennaiParalysis.key?[state.gennaiParalysis.key]:[]);
+    gimmickOffNext=!!state.gimmickOffNext;gimmickOffActive=!!state.gimmickOffActive;
     shingenHalf=!!state.shingenHalf;
     masakadoCounter=state.masakadoCounter||null;
     gennaiParalysis=state.gennaiParalysis||null;
-    ieyasuPending=state.ieyasuPending||null;ieyasuHalf=!!state.ieyasuHalf;
+    ieyasuPendings=Array.isArray(state.ieyasuPendings)?state.ieyasuPendings.map(e=>({heal:e.heal,left:e.left,buff:!!e.buff,buffActive:!!e.buffActive}))
+      :(state.ieyasuPending?[{heal:state.ieyasuPending.heal,left:state.ieyasuPending.left,buff:!!state.ieyasuPending.buff,buffActive:false}]:[]);
+    if(Array.isArray(state.ieyasuPendings))updatePartyMultBuff();
+    ieyasuHalf=!!state.ieyasuHalf;
     okitaBuffTurns=state.okitaBuffTurns||0;okitaBuffFactor=state.okitaBuffFactor||1.5;komachiPending=state.komachiPending||null;
+    komachiSpNext=!!state.komachiSpNext;shingenCounter=state.shingenCounter||null;
+    noguchiGimmickOffNext=Array.isArray(state.noguchiGimmickOffNext)?state.noguchiGimmickOffNext.slice():[];
+    noguchiGimmickOffActive=Array.isArray(state.noguchiGimmickOffActive)?state.noguchiGimmickOffActive.slice():[];
     mobDebuffs=(state.mobDebuffs||[]).map(d=>({...d}));
     topZoom=state.topZoom||0;topZoomAnim=null;
     multDisplay=state.multDisplay||null;
@@ -4270,30 +4438,30 @@
     keiji:[1.08,0,8],noguchi:[1,8,0],gennai:[1,0,8],masakado:[1.08,14,0]};
   const SKILL_DETAIL={
     nobunaga:'敵単体に（1000＋減ったHP×0.5）×倍率ダメージ',
-    ryoma:'ランダムな敵に800×倍率ダメージを（2×倍率切り捨て）回',
+    ryoma:'ランダムな敵に800×倍率ダメージを（2×倍率（切り捨て））回',
     shotoku:'HPを2500×倍率回復',
-    himiko:'バリア2000×倍率',
-    seimei:'4個成立で敵全体を1ターン遅延、5個成立で2ターン遅延',
-    hideyoshi:'このターン味方全体の攻撃1.2倍、敵全体に1000×倍率ダメージ',
-    kenshin:'敵全体に1000×倍率ダメージ、次のターンまで敵の攻撃-50%',
-    saigo:'バリア1000×倍率、敵単体に1500×倍率ダメージ',
+    himiko:'バリアを2000×倍率得る',
+    seimei:'4個成立で敵全体を1ターン遅延、5個成立で敵全体を2ターン遅延',
+    hideyoshi:'このターン、味方全体の倍率1.2倍、敵全体に1000×倍率ダメージ',
+    kenshin:'敵全体に1000×倍率ダメージ、敵の攻撃半減（次のターン終了時まで）',
+    saigo:'バリアを1500×倍率得て、敵単体に1500×倍率ダメージ',
     yamato_takeru:'敵単体に4000×倍率ダメージ',
-    yoritomo:'敵全体に1000×倍率ダメージ、次のターンの味方攻撃後に敵全体に1000×そのターンの倍率ダメージ',
+    yoritomo:'敵単体に1500×倍率ダメージ、続けて敵全体に1500×倍率ダメージ',
     genpaku:'HPを（1500＋減ったHP×0.2）×倍率回復',
-    masamune:'4個成立以上で、このターン受けるダメージを全て無効化し、無効化したダメージの3倍を攻撃者に反射',
-    ieyasu:'倍率切り捨てターン数の間、ターン開始時に1000×倍率回復し、そのターンの被ダメージ半減',
-    kinjiro:'このターン味方全体の攻撃1.2倍、HPを1500×倍率回復',
-    hanzo:'敵単体に1500×倍率ダメージ＋倍率切り捨てターン数の遅延',
+    masamune:'4個以上成立で、このターンの被ダメージ半減（切り捨て）、、元々受けるダメージ×倍率を攻撃者に反射',
+    ieyasu:'倍率（切り上げ）ターンの間、次のターン開始時にHPを1000×倍率回復し、そのターンの被ダメージ半減',
+    kinjiro:'このターン、味方全体の倍率1.2倍、HPを1500×倍率回復',
+    hanzo:'敵単体に1500×倍率ダメージ、倍率（切り捨て）ターンの遅延',
     musashi:'敵単体に1200×倍率ダメージを2回',
-    okita:'自身の攻撃1.5倍（次のターンまで）、敵単体に2000×倍率ダメージ',
-    hokusai:'敵全体に1200×倍率ダメージ',
-    komachi:'バリア1000×倍率、倍率切り捨てターン数の間、毎ターン1000×倍率回復',
-    amakusa:'HPを2000×倍率失い、バリア4000×倍率',
-    keiji:'敵全体に1200×倍率ダメージ、5個成立で敵全体を1ターン遅延',
+    okita:'自身の倍率1.5倍（次のターン終了時まで）、敵単体に2000×倍率ダメージ',
+    hokusai:'敵全体に1500×倍率ダメージ',
+    komachi:'バリアを1000×倍率得て、倍率（切り捨て）ターンの間、毎ターンHPを1000×倍率回復',
+    amakusa:'HPを2000×倍率失い、その倍の量のバリアを得る',
+    keiji:'敵全体に1500×倍率ダメージ、5個成立で敵全体を1ターン遅延',
     noguchi:'HPを2000×倍率回復し、味方のデバフを解除',
-    shingen:'味方全体の攻撃1.2倍、このターンの被ダメージ半減',
-    gennai:'敵全体に1000×倍率ダメージ、敵単体を麻痺（4個成立でこのターン終わりまで、5個成立で次のターン終わりまで）',
-    masakado:'このターン受けたダメージ合計×2×倍率を敵単体に与え、その50%を敵全体にも与える'
+    shingen:'このターン、味方全体の倍率1.2倍、このターンの被ダメージ半減',
+    gennai:'敵全体に1000×倍率ダメージ、4個成立で敵単体を麻痺',
+    masakado:'このターン受けたダメージ合計×2×倍率を敵単体に与え、その半分を敵全体にも与える'
   };
   const CHAR_DETAIL_PANEL={x:70,y:60,w:580,h:1160};
   const CHAR_DETAIL_BUST={x:110,y:170,w:500,h:453};
@@ -5355,8 +5523,10 @@
       // host-only, needs at least one guest in the room, and asks
       // ○○を開始しますか？ first.
       if(hit(MULTI_QUEST_START_BTN)){
-        if(multiRole==='host'&&canStartMultiQuest())
-          questConfirm={kind:multiFormation.kind,area:multiFormation.area,label:multiFormation.label,start:true};
+        if(multiRole==='host'&&canStartMultiQuest()){
+          if(hasDuplicateIds(multiDisplayedIds()))multiDuplicateError();
+          else questConfirm={kind:multiFormation.kind,area:multiFormation.area,label:multiFormation.label,start:true};
+        }
         return true;
       }
       if(hit(MULTI_FORMATION_BACK_BTN)){
@@ -6427,10 +6597,18 @@
     drawNext();
     if(topZoom>0)drawTop();
     if(multDisplay){
-      ctx.font='900 54px sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
+      ctx.textAlign='center';ctx.textBaseline='middle';
+      ctx.font='900 54px sans-serif';
       ctx.lineWidth=8;ctx.strokeStyle='rgba(0,0,0,.75)';
       ctx.strokeText(multDisplay.text,multDisplay.x,multDisplay.y);
-      ctx.fillStyle='#fde68a';ctx.fillText(multDisplay.text,multDisplay.x,multDisplay.y);
+      ctx.fillStyle=multDisplay.color||'#fde68a';
+      ctx.fillText(multDisplay.text,multDisplay.x,multDisplay.y);
+      if(multDisplay.subText){
+        ctx.font='900 32px sans-serif';ctx.lineWidth=6;
+        ctx.strokeText(multDisplay.subText,multDisplay.x,multDisplay.y+48);
+        ctx.fillStyle='#67e8f9';
+        ctx.fillText(multDisplay.subText,multDisplay.x,multDisplay.y+48);
+      }
       ctx.textAlign='left';
     }
     popups=popups.filter(p=>p.t<70);
@@ -6584,7 +6762,25 @@
     if(p.hp<=0&&gimmicksAllDisabled())applyGimmickShutdown();
     return dealt;
   }
+  // Amakusa (dedicated item, always on while in the party): losing
+  // 3000+ barrier at once deals double that amount to the attacker,
+  // no cap, no special-move condition. Called from every barrier
+  // loss path (allyDamage absorption, gargoyle barrier clear).
+  function amakusaBarrierLoss(lost,sourceKey){
+    if(lost<3000||isVictory()||allyHP<=0)return;
+    const amakusa=PARTY.find(ch=>ch.id==='amakusa');
+    if(!amakusa||!dedicatedItem(amakusa))return;
+    const key=(sourceKey&&parts[sourceKey]&&parts[sourceKey].hp>0)?sourceKey:currentTarget();
+    if(!key)return;
+    log(`天草四郎 バリア${Math.round(lost)}喪失→攻撃者に${Math.round(lost*2)}ダメージ`);
+    popup(360,430,'反撃 '+Math.round(lost*2),'#d8b4fe');
+    damagePart(key,lost*2,'反撃');
+  }
   function allyDamage(amount,reflected,sourceKey){
+    // Damage before any mitigation (Kenshin's enemy attack down,
+    // Ieyasu/Shingen halving, Masamune's own halving): Masamune's
+    // reflection is based on this pre-reduction amount.
+    const preReduction=amount;
     // Kenshin: enemy attacks halved (mirror-reflected damage is not
     // an enemy attack, so it is not reduced). Ieyasu: ALL damage
     // taken halved. Both stack multiplicatively.
@@ -6592,26 +6788,43 @@
     if(ieyasuHalf)amount*=0.5;
     if(shingenHalf)amount*=0.5; // Shingen: halved this turn (stacks with Ieyasu)
     amount*=1+mobDebuffPct('taken'); // mob debuff: damage taken up
-    // Masamune: ALL damage taken this turn is nullified and
-    // immediately reflected to the attacker for the same amount
-    // (no multiplier), one
-    // enemy attack at a time. Mirror-reflected damage reflects
-    // back to the mirror (damagePart does not re-reflect from
-    // the mirror itself, so this cannot loop).
+    // Masamune: on a 4+ safe judgement, damage taken this turn is
+    // halved (floored) and the pre-reduction amount x multiplier
+    // is reflected to the attacker; with his dedicated item on a
+    // 5-piece safe it is fully nullified and reflected at
+    // x2 x multiplier instead (also pre-reduction based).
+    // Mirror-reflected damage reflects back to the mirror
+    // (damagePart does not re-reflect from the mirror itself, so
+    // this cannot loop).
     if(masamuneGuard&&amount>0){
-      const dealt=amount*masamuneGuard.factor;
-      log(`伊達政宗 反射！${Math.round(amount)}ダメージ無効→攻撃者に${Math.round(dealt)}ダメージ`);
+      const original=preReduction;
+      const dealt=original*masamuneGuard.factor;
+      if(masamuneGuard.mode==='nullify'){
+        log(`伊達政宗 反射！${Math.round(original)}ダメージ無効→攻撃者に${Math.round(dealt)}ダメージ`);
+        popup(360,430,'反射 '+Math.round(dealt),'#93c5fd');
+        if(!isVictory()){
+          const key=(sourceKey&&parts[sourceKey]&&parts[sourceKey].hp>0)?sourceKey:currentTarget();
+          if(key)damagePart(key,dealt,'反射');
+        }
+        return;
+      }
+      amount=Math.floor(amount/2);
+      log(`伊達政宗 反射！${Math.round(original)}ダメージ半減→攻撃者に${Math.round(dealt)}ダメージ`);
       popup(360,430,'反射 '+Math.round(dealt),'#93c5fd');
       if(!isVictory()){
         const key=(sourceKey&&parts[sourceKey]&&parts[sourceKey].hp>0)?sourceKey:currentTarget();
         if(key)damagePart(key,dealt,'反射');
       }
-      return;
+      // fall through: the halved amount is taken (barrier first)
     }
     // Masakado: accumulate damage actually taken this turn
     // (post-reduction, barrier absorption included) for the
     // counter after the enemy phase.
     if(masakadoCounter&&amount>0)masakadoCounter.total+=amount;
+    // Shingen (dedicated item): damage actually taken (barrier
+    // absorption + HP loss, post-reduction) becomes barrier at
+    // next turn start.
+    if(shingenCounter&&amount>0)shingenCounter.total+=amount;
     const absorbed=Math.min(barrier,amount);
     barrier-=absorbed;
     allyHP-=(amount-absorbed);redFlash=.45;screenShake=20;
@@ -6620,6 +6833,7 @@
     if(absorbed>0&&hpDamage>0)popup(360,430,`${reflected?'反射 ':''}バリア -${Math.round(absorbed)} / -${Math.round(hpDamage)}`,'#7dd3fc');
     else if(absorbed>0)popup(360,430,`${reflected?'反射 ':''}バリア -${Math.round(absorbed)}`,'#7dd3fc');
     else popup(360,430,(reflected?'反射 -':'-')+Math.round(amount),'#f87171');
+    if(absorbed>0)amakusaBarrierLoss(absorbed,sourceKey);
   }
   async function resolveTurn(){
     const runId=battleRunId;
@@ -6628,7 +6842,7 @@
     // from here instead of double-applying damage.
     if(netQuestActive&&netAuthority)netSendSnapshot(true,true);
     phase='resolve';
-    turnAtkMult=1;masamuneGuard=null;shingenHalf=false;masakadoCounter=null; // this-turn effects start fresh
+    turnAtkMult=1;turnNormalAtkBonus=0;masamuneGuard=null;shingenHalf=false;masakadoCounter=null; // this-turn effects start fresh
     // Light gimmick: the instant the countdown ends, every placed
     // piece's hidden color is revealed (unplaced pieces stay hidden).
     pieces.forEach(b=>{if(b.plugin.released)b.plugin.revealed=true;});
@@ -6678,8 +6892,10 @@
     const safeList=[...safe].sort((a,b)=>
       (a.bounds.min.y-b.bounds.min.y)||(a.bounds.min.x-b.bounds.min.x));
     const n=safeList.length,baseMult=MULT[n]||0;
-    const spSafe=safeList.some(b=>b.plugin.isSP);
-    const mult=spSafe?baseMult*1.5:baseMult; // SP ball: whole multiplier x1.5, before specials
+    const spCount=safeList.filter(b=>b.plugin.isSP).length;
+    const spSafe=spCount>0;
+    const spMult=Math.pow(1.5,spCount); // each SP ball: whole multiplier x1.5
+    const mult=baseMult*spMult; // before specials
     // SP gauge: normal piece +2, special ball +3, SP ball +0; every 50
     // stocks one SP ball (max 1 stocked: if one is already unused the
     // gauge just resets) and the excess carries over (across stages too)
@@ -6688,23 +6904,38 @@
       spGauge+=b.plugin.isBall?3:2;
       while(spGauge>=50){spGauge-=50;if(spStock<1)spStock=1;}
     });
-    log(`セーフ判定：${n}個成立（倍率×${fmtMult(mult)}${spSafe?' SP×1.5':''}）`);
+    log(`セーフ判定：${n}個成立（倍率×${fmtMult(baseMult)}${spSafe?' SP×'+fmtMult(spMult):''}）`);
     // glow sequence with multiplier above first safe piece
     if(n>0){
       const first=safeList[0];
       for(let i=0;i<n;i++){
         flash.clear();flash.add(safeList[i]);
-        // Once the SP ball itself glows, jump straight to the final
-        // SP multiplier (e.g. x4.5) instead of building up to it.
-        const shown=(spSafe&&safeList.slice(0,i+1).some(b=>b.plugin.isSP))?mult:MULT[i+1];
-        multDisplay={x:first.position.x,y:first.bounds.min.y-44,text:'×'+fmtMult(shown)};
+        // Build the safe-count multiplier up in stages (x1.0..x3.0).
+        // While only SP balls have glowed, the SP multiplier sits in
+        // the main position in SP colour; once a normal piece glows,
+        // the normal multiplier takes the main position and the SP
+        // multiplier moves below it in a smaller size.
+        const shownSp=safeList.slice(0,i+1).filter(b=>b.plugin.isSP).length;
+        const shownNormal=(i+1)-shownSp;
+        multDisplay=shownNormal===0
+          ?{x:first.position.x,y:first.bounds.min.y-44,
+            text:'SP×'+fmtMult(Math.pow(1.5,shownSp)),color:'#67e8f9'}
+          :{x:first.position.x,y:first.bounds.min.y-44,
+            text:'×'+fmtMult(MULT[i+1]||baseMult),
+            subText:shownSp?'SP×'+fmtMult(Math.pow(1.5,shownSp)):null};
         await sleep(480);
       }
       flash.clear();
       if(spSafe){
-        // Show the final SP multiplier and buff the whole party before
-        // the zoom and before any special move is processed.
-        multDisplay={x:first.position.x,y:first.bounds.min.y-44,text:'×'+fmtMult(mult)};
+        // Keep the final staged display and buff the whole party
+        // before the zoom and before any special move is processed.
+        // SP-only safe: the SP multiplier stays in the main position.
+        const spOnly=safeList.every(b=>b.plugin.isSP);
+        multDisplay=spOnly
+          ?{x:first.position.x,y:first.bounds.min.y-44,
+            text:'SP×'+fmtMult(spMult),color:'#67e8f9'}
+          :{x:first.position.x,y:first.bounds.min.y-44,text:'×'+fmtMult(baseMult),
+            subText:'SP×'+fmtMult(spMult)};
         partyBuffFx=performance.now();
         PARTY.forEach((ch,i)=>{partyFlash[i]=performance.now();});
         await sleep(1000);
@@ -6719,8 +6950,17 @@
     if(runId!==battleRunId)return;
     const safeColors=new Set(safeList.map(b=>b.plugin.color));
     const specialPartyIdx=new Set(safeList.filter(b=>b.plugin.isBall&&!b.plugin.isSP).map(b=>b.plugin.partyIdx));
-    // specials first, in glow order, before normal attacks
-    for(const b of safeList){
+    // specials first, before normal attacks. 号令 / party-multiplier
+    // specials (Hideyoshi, Kinjiro, Shingen) resolve before other
+    // specials activated at the same time; among themselves and
+    // among the rest, glow order is kept (stable sort).
+    const specialOrder=safeList.filter(b=>b.plugin.isBall&&!b.plugin.isSP)
+      .map((b,i)=>({b,i,ch:PARTY[b.plugin.partyIdx]||PARTY.find(p=>p.id===b.plugin.charId)}))
+      .sort((a,c)=>{
+        const pri=x=>x.ch&&['hideyoshi','kinjiro','shingen'].includes(x.ch.id)?0:1;
+        return pri(a)-pri(c)||a.i-c.i;
+      }).map(x=>x.b);
+    for(const b of specialOrder){
       if(!b.plugin.isBall||b.plugin.isSP)continue;
       if(isVictory()||allyHP<=0)break;
       const ch=PARTY[b.plugin.partyIdx]||
@@ -6733,151 +6973,252 @@
       partyFlash[PARTY.indexOf(ch)]=performance.now();
       if(ch.id==='nobunaga'){
         // (1000 + 50% of missing HP) x mult, single target.
+        // Dedicated item: missing-HP rate 0.7, and just before the
+        // special resolves ally HP is halved (rounded up), so the
+        // damage is calculated from the halved HP.
+        if(dedicatedItem(ch))allyHP=Math.ceil(allyHP/2);
         const dmg=(1000+Math.max(0,allyMax-allyHP)*(dedicatedItem(ch)?0.7:0.5))*mult;
         log(`織田信長 必殺技！ターゲット単体に${Math.round(dmg)}火ダメージ`);
         damagePart(currentTarget(),allyDmg(dmg*affinity('red',BOSS.color),true),'必殺技','red');
       }else if(ch.id==='ryoma'){
         // floor(2 x mult) hits of 800 x mult on random living parts
         // (repeats allowed; dead parts are never picked).
-        const hits=Math.floor(2*mult)+(dedicatedItem(ch)?1:0);
+        const hits=Math.floor(2*mult)+(dedicatedItem(ch)?2:0);
         log(`坂本龍馬 必殺技！ランダムな敵に${hits}回水ダメージ`);
         for(let i=0;i<hits;i++){
           if(isVictory()||allyHP<=0)break;
           const alive=aliveParts();
           if(!alive.length)break;
           const key=alive[Math.floor(Math.random()*alive.length)];
-          damagePart(key,allyDmg((dedicatedItem(ch)?900:800)*mult*affinity('blue',BOSS.color),true),'必殺技','blue');
+          damagePart(key,allyDmg((dedicatedItem(ch)?1000:800)*mult*affinity('blue',BOSS.color),true),'必殺技','blue');
           if(i<hits-1)await sleep(260);
           if(runId!==battleRunId)return;
         }
       }else if(ch.id==='shotoku'){
-        // Hidden: healing past max HP converts to barrier.
+        // Dedicated item only: healing past max HP converts to
+        // barrier at x1.5 (no conversion without the item).
         const heal=allyHeal(2500*mult);
         const actual=Math.min(heal,Math.max(0,allyMax-allyHP));
         allyHP+=actual;
         const overflow=heal-actual;
-        if(overflow>0)barrier+=overflow*(dedicatedItem(ch)?1.5:1);
-        log(`聖徳太子 必殺技！味方HP${Math.round(actual)}回復（${Math.round(allyHP)}）${overflow>0?`＋超過分バリア${Math.round(overflow)}`:''}`);
-        popup(360,300,'+'+Math.round(actual)+(overflow>0?' バリア +'+Math.round(overflow):''),'#86efac');
+        const barrierGain=(overflow>0&&dedicatedItem(ch))?overflow*1.5:0;
+        barrier+=barrierGain;
+        log(`聖徳太子 必殺技！味方HP${Math.round(actual)}回復（${Math.round(allyHP)}）${barrierGain>0?`＋超過分バリア${Math.round(barrierGain)}`:''}`);
+        popup(360,300,'+'+Math.round(actual)+(barrierGain>0?' バリア +'+Math.round(barrierGain):''),'#86efac');
       }else if(ch.id==='himiko'){
-        const gain=(dedicatedItem(ch)?3000:2000)*mult;
+        // Base barrier 2000 x mult always. Dedicated item adds on
+        // top of it: HP at or below half adds another 2000 x mult
+        // barrier (4000 total); HP at or above half full-heals;
+        // exactly half gets both the extra barrier and the heal.
+        const half=allyMax/2;
+        let gain=2000*mult*multBuff();
+        const healed=dedicatedItem(ch)&&allyHP>=half;
+        if(dedicatedItem(ch)&&allyHP<=half)gain+=2000*mult*multBuff();
         barrier+=gain;
-        log(`卑弥呼 必殺技！バリア${Math.round(gain)}展開（残り${Math.round(barrier)}）`);
-        popup(360,300,'バリア +'+Math.round(gain),'#7dd3fc');
+        if(healed)allyHP=allyMax;
+        log(`卑弥呼 必殺技！バリア${Math.round(gain)}展開（残り${Math.round(barrier)}）${healed?'＋味方HP全回復':''}`);
+        popup(360,300,'バリア +'+Math.round(gain)+(healed?' 全回復':''),'#7dd3fc');
       }else if(ch.id==='hideyoshi'){
         // Party attack x1.2 for this turn only, applied first so it
         // also boosts this special itself (mult 3.0 -> 1200x3=3600).
-        turnAtkMult*=(dedicatedItem(ch)?1.35:1.2);
-        log('豊臣秀吉 必殺技！味方全体攻撃1.2倍（このターン）＋全部位に火ダメージ');
-        popup(360,300,'攻撃アップ','#fca5a5');
-        aliveParts().forEach(k=>damagePart(k,allyDmg(1000*mult*affinity('red',BOSS.color),true),'必殺技','red'));
+        turnAtkMult*=(dedicatedItem(ch)?1.4:1.2);
+        log('豊臣秀吉 必殺技！このターン、味方全体の倍率1.2倍＋全部位に火ダメージ');
+        popup(360,300,'倍率アップ','#fca5a5');
+        aliveParts().forEach(k=>damagePart(k,allyDmg((dedicatedItem(ch)?1500:1000)*mult*affinity('red',BOSS.color),true),'必殺技','red'));
       }else if(ch.id==='kenshin'){
-        enemyDownTurns=2;enemyDownFactor=dedicatedItem(ch)?0.4:0.5; // this turn's and next turn's enemy phase
+        enemyDownTurns=2;enemyDownFactor=dedicatedItem(ch)?0.2:0.5; // through the end of next turn
         log('上杉謙信 必殺技！全部位に水ダメージ＋敵攻撃-50%（次のターンまで）');
         popup(360,300,'敵攻撃ダウン','#93c5fd');
-        aliveParts().forEach(k=>damagePart(k,allyDmg((dedicatedItem(ch)?1100:1000)*mult*affinity('blue',BOSS.color),true),'必殺技','blue'));
+        aliveParts().forEach(k=>damagePart(k,allyDmg((dedicatedItem(ch)?1500:1000)*mult*affinity('blue',BOSS.color),true),'必殺技','blue'));
       }else if(ch.id==='saigo'){
-        const gain=(dedicatedItem(ch)?1500:1000)*mult;
+        const gain=(dedicatedItem(ch)?2000:1500)*mult*multBuff();
         barrier+=gain;
         log(`西郷隆盛 必殺技！バリア${Math.round(gain)}展開＋ターゲット単体に木ダメージ`);
         popup(360,300,'バリア +'+Math.round(gain),'#7dd3fc');
-        damagePart(currentTarget(),allyDmg((dedicatedItem(ch)?1800:1500)*mult*affinity('green',BOSS.color),true),'必殺技','green');
+        damagePart(currentTarget(),allyDmg((dedicatedItem(ch)?3000:1500)*mult*affinity('green',BOSS.color),true),'必殺技','green');
       }else if(ch.id==='yamato_takeru'){
         log('ヤマトタケル 必殺技！ターゲット単体に光の大ダメージ');
-        damagePart(currentTarget(),allyDmg((dedicatedItem(ch)?5000:4000)*mult*affinity('yellow',BOSS.color),true),'必殺技','yellow');
+        if(dedicatedItem(ch)){
+          // 6000 x mult; on a kill, strike the lowest-HP remaining
+          // enemy again, repeating. The cut-in already played once
+          // before this branch; chain hits never replay it.
+          let key=currentTarget();
+          while(key&&parts[key]&&parts[key].hp>0&&!isVictory()&&allyHP>0){
+            damagePart(key,allyDmg(6000*mult*affinity('yellow',BOSS.color),true),'必殺技','yellow');
+            if(!parts[key]||parts[key].hp>0)break;
+            const alive=aliveParts();
+            if(!alive.length||isVictory())break;
+            key=alive.reduce((a,k)=>parts[k].hp<parts[a].hp?k:a,alive[0]);
+            await sleep(380);
+            if(runId!==battleRunId)return;
+          }
+        }else{
+          damagePart(currentTarget(),allyDmg(4000*mult*affinity('yellow',BOSS.color),true),'必殺技','yellow');
+        }
       }else if(ch.id==='yoritomo'){
-        // All parts 1000 x mult now; after next turn's ally attacks,
-        // all parts again for 1000 x THAT turn's multiplier (0 safe
-        // pieces next turn -> mult 0 -> no damage).
-        yoritomoFollow={fresh:true,mult:dedicatedItem(ch)?1.5:1};
-        log('源頼朝 必殺技！全部位に闇ダメージ＋次のターンにも追撃');
-        popup(360,300,'追撃','#d8b4fe');
-        aliveParts().forEach(k=>damagePart(k,allyDmg((dedicatedItem(ch)?1100:1000)*mult*affinity('purple',BOSS.color),true),'必殺技','purple'));
+        // Single target, then all enemies (no next-turn follow-up).
+        // Dedicated item: 2000/2000 and party normal-attack power
+        // +1000 x mult for this turn.
+        const base=dedicatedItem(ch)?2000:1500;
+        if(dedicatedItem(ch))turnNormalAtkBonus+=1000*mult;
+        log('源頼朝 必殺技！ターゲット単体＋全部位に闇ダメージ');
+        popup(360,300,'単体＋全体','#d8b4fe');
+        damagePart(currentTarget(),allyDmg(base*mult*affinity('purple',BOSS.color),true),'必殺技','purple');
+        if(!isVictory()&&allyHP>0){
+          await sleep(380);
+          if(runId!==battleRunId)return;
+          aliveParts().forEach(k=>damagePart(k,allyDmg(base*mult*affinity('purple',BOSS.color),true),'必殺技','purple'));
+        }
       }else if(ch.id==='genpaku'){
-        // (1500 + 20% of missing HP, floored) x mult heal. E.g.
-        // 15000 missing and mult 3.0 -> (1500+3000)x3 = 13500 heal
-        // (capped at max HP).
-        const heal=allyHeal(((dedicatedItem(ch)?1800:1500)+Math.floor(Math.max(0,allyMax-allyHP)*(dedicatedItem(ch)?0.3:0.2)))*mult);
-        allyHP=Math.min(allyMax,allyHP+heal);
-        log(`杉田玄白 必殺技！味方HP${Math.round(heal)}回復（${Math.round(allyHP)}）`);
-        popup(360,300,'+'+Math.round(heal),'#86efac');
+        // (1500 + 20% of missing HP, floored) x mult heal, capped
+        // at max HP. Dedicated item: (2000 + 30% of missing HP);
+        // at full HP that amount instead hits all enemies.
+        if(dedicatedItem(ch)&&allyHP>=allyMax){
+          log('杉田玄白 必殺技！全部位に火ダメージ');
+          aliveParts().forEach(k=>damagePart(k,allyDmg(2000*mult*affinity('red',BOSS.color),true),'必殺技','red'));
+        }else{
+          const heal=allyHeal(((dedicatedItem(ch)?2000:1500)+Math.floor(Math.max(0,allyMax-allyHP)*(dedicatedItem(ch)?0.3:0.2)))*mult);
+          allyHP=Math.min(allyMax,allyHP+heal);
+          log(`杉田玄白 必殺技！味方HP${Math.round(heal)}回復（${Math.round(allyHP)}）`);
+          popup(360,300,'+'+Math.round(heal),'#86efac');
+        }
       }else if(ch.id==='masamune'){
-        // Reflect all damage taken this turn (see allyDamage),
-        // same amount, no multiplier (the x1.5 on a 5-piece safe
-        // was removed in the 2026-12-29 balance pass).
-        if(n>=4){ // reflect only on a 4+ safe judgement
-          masamuneGuard={factor:dedicatedItem(ch)?4:3};
+        // 4+ safe: halve damage taken this turn (floored) and
+        // reflect the pre-reduction amount x multiplier.
+        // Dedicated item on a 5-piece safe: fully nullify and
+        // reflect pre-reduction x2 x multiplier. Below 4 safe:
+        // heal 500 x mult
+        // (not written in the skill description).
+        if(n>=5&&dedicatedItem(ch)){
+          masamuneGuard={mode:'nullify',factor:2*mult*multBuff()};
           log('伊達政宗 必殺技！このターン受けるダメージを全て無効化して反射');
           popup(360,300,'反射の構え','#93c5fd');
-        }else log('伊達政宗 必殺技！反射は4個成立以上で発動（今回は不発）');
+        }else if(n>=4){
+          masamuneGuard={mode:'half',factor:mult*multBuff()};
+          log('伊達政宗 必殺技！このターン受けるダメージを半減して反射');
+          popup(360,300,'反射の構え','#93c5fd');
+        }else{
+          const heal=allyHeal(500*mult);
+          allyHP=Math.min(allyMax,allyHP+heal);
+          log(`伊達政宗 必殺技！味方HP${Math.round(heal)}回復（${Math.round(allyHP)}）`);
+          popup(360,300,'+'+Math.round(heal),'#86efac');
+        }
       }else if(ch.id==='ieyasu'){
-        // From next turn start: floor(mult) turns of 1000 x mult
-        // heal at turn start + all damage taken halved that turn.
-        const turns=Math.floor(mult),heal=(dedicatedItem(ch)?1400:1000)*mult;
-        ieyasuPending={heal,left:turns};
+        // From next turn start, for ceil(mult) turns counted from
+        // that next turn: heal 1000 x mult (the multiplier at
+        // activation, 号令 included) at turn start and halve all
+        // damage taken that turn. Dedicated item: base 1500 and
+        // the party multiplier x1.1 while the heal turns run,
+        // expiring at the end of the last heal turn; recasting
+        // stacks another effect with its own expiry.
+        const turns=Math.ceil(mult),heal=(dedicatedItem(ch)?1500:1000)*mult*turnAtkMult;
+        ieyasuPendings.push({heal,left:turns,buff:dedicatedItem(ch),buffActive:false});
         log(`徳川家康 必殺技！次のターンから${turns}ターン、継続回復${Math.round(heal)}＋ダメージ半減`);
         popup(360,300,'継続回復・半減','#86efac');
       }else if(ch.id==='kinjiro'){
-        // Party attack x1.2 for this turn only, then heal 1500 x mult.
-        turnAtkMult*=(dedicatedItem(ch)?1.35:1.2);
+        // Party multiplier x1.2 this turn (applied first, so his
+        // own heal gets it too), then heal 1500 x mult. Dedicated
+        // item: x1.4, heal 2000, and a 5-piece safe delays every
+        // enemy by 1 turn.
+        turnAtkMult*=(dedicatedItem(ch)?1.4:1.2);
         const heal=allyHeal((dedicatedItem(ch)?2000:1500)*mult);
         allyHP=Math.min(allyMax,allyHP+heal);
-        log(`二宮金次郎 必殺技！味方全体攻撃1.2倍（このターン）＋味方HP${Math.round(heal)}回復`);
-        popup(360,300,'攻撃アップ +'+Math.round(heal),'#fde68a');
+        const delay=(dedicatedItem(ch)&&n>=5)?1:0;
+        if(delay>0)aliveParts().forEach(k=>{if(typeof parts[k].count==='number')parts[k].count+=delay;});
+        log(`二宮金次郎 必殺技！このターン、味方全体の倍率1.2倍＋味方HP${Math.round(heal)}回復${delay?'＋敵全体1ターン遅延':''}`);
+        popup(360,300,'倍率アップ +'+Math.round(heal),'#fde68a');
       }else if(ch.id==='hanzo'){
         // Single target 1500 x mult + delay floor(mult) turns.
+        // Dedicated item: 2000, delay +1, and every enemy that
+        // will act this turn is paralyzed, including non-attacking
+        // parts (flag, mirror, healing parts). Judged after the hit
+        // and the delay, so if breaking equipment drops the boss
+        // body to count 1 (acts this turn), the boss is included.
         const key=currentTarget(),delay=Math.floor(mult)+(dedicatedItem(ch)?1:0);
         log(`服部半蔵 必殺技！ターゲット単体に闇ダメージ＋行動を${delay}ターン遅延`);
         popup(360,300,'遅延','#d8b4fe');
         damagePart(key,allyDmg((dedicatedItem(ch)?2000:1500)*mult*affinity('purple',BOSS.color),true),'必殺技','purple');
         if(parts[key]&&parts[key].hp>0&&typeof parts[key].count==='number')parts[key].count+=delay;
-      }else if(ch.id==='musashi'||ch.id==='hokusai'){
-        // Hidden: the fewer pieces are safe, the stronger it gets.
-        // Effective multiplier = mult x 10^(failed/4), so a solo
-        // safe ball reaches x10 (SP + this ball alone is about
-        // x10.1). Musashi hits one target twice; if the first hit
-        // kills, the second flies to the living part with the
-        // most HP left. Hokusai hits every part once.
-        const effMult=mult*Math.pow(10,(5-n)/4);
-        if(ch.id==='musashi'){
-          log('宮本武蔵 必殺技！ターゲット単体に火ダメージ2回');
-          let key=currentTarget();
-          damagePart(key,allyDmg((dedicatedItem(ch)?1400:1200)*effMult*affinity('red',BOSS.color),true),'必殺技','red');
+        if(dedicatedItem(ch)&&!isVictory()&&allyHP>0){
+          aliveParts().forEach(k=>{
+            if(typeof parts[k].count==='number'&&parts[k].count<=1&&!paralyzedKeys.includes(k)){
+              paralyzedKeys.push(k);
+              popup(PART_POS[k].x,PART_POS[k].y-70,'麻痺','#d8b4fe');
+              log(`${parts[k].name}が麻痺した！`);
+            }
+          });
+        }
+      }else if(ch.id==='musashi'){
+        // 1200 x mult twice on one target; if the first hit kills,
+        // the second flies to the living part with the most HP.
+        // Dedicated item: replaced by 800 x (6 - safe count) x2
+        // x mult twice (fewer safe = stronger).
+        const base=dedicatedItem(ch)?800*(6-n)*2:1200;
+        log('宮本武蔵 必殺技！ターゲット単体に火ダメージ2回');
+        let key=currentTarget();
+        damagePart(key,allyDmg(base*mult*affinity('red',BOSS.color),true),'必殺技','red');
+        await sleep(380);
+        if(runId!==battleRunId)return;
+        if(!isVictory()&&allyHP>0){
+          if(!parts[key]||parts[key].hp<=0){
+            const alive=aliveParts();
+            if(alive.length)key=alive.reduce((a,k)=>parts[k].hp>parts[a].hp?k:a,alive[0]);
+          }
+          if(parts[key]&&parts[key].hp>0)
+            damagePart(key,allyDmg(base*mult*affinity('red',BOSS.color),true),'必殺技','red');
+        }
+      }else if(ch.id==='hokusai'){
+        // All enemies 1500 x mult. Dedicated item: rewritten to
+        // 1000 x mult x number of party colors; with a single-color
+        // party, a 4+ safe also delays every enemy by 1 turn.
+        const colors=new Set(PARTY.map(p=>p.color)).size;
+        const base=dedicatedItem(ch)?1000*colors:1500;
+        const delay=(dedicatedItem(ch)&&colors===1&&n>=4)?1:0;
+        log(`葛飾北斎 必殺技！全部位に木の大ダメージ${delay?'＋敵全体1ターン遅延':''}`);
+        if(delay>0)popup(360,300,'遅延','#86efac');
+        aliveParts().forEach(k=>damagePart(k,allyDmg(base*mult*affinity('green',BOSS.color),true),'必殺技','green'));
+        if(delay>0)aliveParts().forEach(k=>{if(typeof parts[k].count==='number')parts[k].count+=delay;});
+      }else if(ch.id==='okita'){
+        // Own multiplier x1.5 through next turn end, then a
+        // single-target hit the buff also boosts: 2000 x 1.5 x mult.
+        // Dedicated item: x2.0; if the target survives, strike the
+        // same target again with the same calculation, and if it
+        // still survives, delay it by 1 turn. A kill ends it.
+        okitaBuffTurns=2;okitaBuffFactor=dedicatedItem(ch)?2.0:1.5;
+        log(`沖田総司 必殺技！自身の倍率${okitaBuffFactor}倍（次のターン終了時まで）＋ターゲット単体に水ダメージ`);
+        popup(360,300,'攻撃アップ','#93c5fd');
+        const key=currentTarget();
+        const hit=()=>damagePart(key,allyDmg(2000*okitaBuffFactor*mult*affinity('blue',BOSS.color),true),'必殺技','blue');
+        hit();
+        if(dedicatedItem(ch)&&parts[key]&&parts[key].hp>0&&!isVictory()&&allyHP>0){
           await sleep(380);
           if(runId!==battleRunId)return;
-          if(!isVictory()&&allyHP>0){
-            if(!parts[key]||parts[key].hp<=0){
-              const alive=aliveParts();
-              if(alive.length)key=alive.reduce((a,k)=>parts[k].hp>parts[a].hp?k:a,alive[0]);
-            }
-            if(parts[key]&&parts[key].hp>0)
-              damagePart(key,allyDmg((dedicatedItem(ch)?1400:1200)*effMult*affinity('red',BOSS.color),true),'必殺技','red');
+          hit();
+          if(parts[key]&&parts[key].hp>0&&!isVictory()&&allyHP>0&&typeof parts[key].count==='number'){
+            parts[key].count+=1;
+            popup(PART_POS[key].x,PART_POS[key].y-70,'遅延','#93c5fd');
+            log(`${parts[key].name}を1ターン遅延した！`);
           }
-        }else{
-          log('葛飾北斎 必殺技！全部位に木の大ダメージ');
-          aliveParts().forEach(k=>damagePart(k,allyDmg((dedicatedItem(ch)?1500:1200)*effMult*affinity('green',BOSS.color),true),'必殺技','green'));
         }
-      }else if(ch.id==='okita'){
-        // Own attack x1.5 through next turn (separate from the
-        // party-wide 号令), then a single-target hit that the
-        // buff also boosts: 2000 x 1.5 x mult.
-        okitaBuffTurns=2;okitaBuffFactor=dedicatedItem(ch)?1.8:1.5;
-        log('沖田総司 必殺技！自身の攻撃1.5倍（次のターンまで）＋ターゲット単体に水ダメージ');
-        popup(360,300,'攻撃アップ','#93c5fd');
-        damagePart(currentTarget(),allyDmg(2000*okitaBuffFactor*mult*affinity('blue',BOSS.color),true),'必殺技','blue');
       }else if(ch.id==='komachi'){
         // Barrier now, then floor(mult) turns of heal at turn
-        // start, the same shape as Ieyasu without the halving.
-        const gain=(dedicatedItem(ch)?1400:1000)*mult,turns=Math.floor(mult),heal=(dedicatedItem(ch)?1400:1000)*mult;
+        // start. Dedicated item: a 4+ safe delays every enemy by
+        // 1 turn; a 5 safe also replaces one of next turn's five
+        // blocks with an SP ball (no SP stock spent).
+        const gain=1000*mult*multBuff(),turns=Math.floor(mult),heal=1000*mult*turnAtkMult;
         barrier+=gain;
         komachiPending={heal,left:turns};
-        log(`小野小町 必殺技！バリア${Math.round(gain)}展開＋次のターンから${turns}ターン継続回復${Math.round(heal)}`);
+        const delay=(dedicatedItem(ch)&&n>=4)?1:0;
+        if(delay>0)aliveParts().forEach(k=>{if(typeof parts[k].count==='number')parts[k].count+=delay;});
+        if(dedicatedItem(ch)&&n>=5)komachiSpNext=true;
+        log(`小野小町 必殺技！バリア${Math.round(gain)}展開＋次のターンから${turns}ターン継続回復${Math.round(heal)}${delay?'＋敵全体1ターン遅延':''}${komachiSpNext?'＋次のターンブロック1つがSP玉に':''}`);
         popup(360,300,'バリア +'+Math.round(gain),'#fde68a');
       }else if(ch.id==='amakusa'){
-        // Self-harm barrier: lose 2000 x mult HP, gain 4000 x mult
-        // barrier. Hidden: if current HP is at or below the cost,
-        // neither happens and she heals 1000 x mult instead.
-        const cost=(dedicatedItem(ch)?1000:2000)*mult;
+        // Lose 2000 x mult HP, gain double that amount of barrier.
+        // If current HP is at or below the cost, neither happens
+        // and he heals 1000 x mult instead. The dedicated item's
+        // barrier-loss counter is always on (amakusaBarrierLoss).
+        const cost=2000*mult;
         if(allyHP<=cost){
           const heal=allyHeal(1000*mult);
           allyHP=Math.min(allyMax,allyHP+heal);
@@ -6885,65 +7226,87 @@
           popup(360,300,'+'+Math.round(heal),'#d8b4fe');
         }else{
           allyHP-=cost;
-          const gain=(dedicatedItem(ch)?5000:4000)*mult;
+          const gain=4000*mult*multBuff();
           barrier+=gain;
           log(`天草四郎 必殺技！HP${Math.round(cost)}を失ってバリア${Math.round(gain)}展開（残り${Math.round(barrier)}）`);
           popup(360,300,'バリア +'+Math.round(gain),'#d8b4fe');
         }
       }else if(ch.id==='keiji'){
-        // All parts 1200 x mult; a 5-piece safe also delays every
-        // enemy part by 1 turn (same shape as Seimei's delay).
-        const delay=n>=(dedicatedItem(ch)?4:5)?1:0;
+        // All enemies 1500 x mult; a 5 safe delays every enemy by
+        // 1 turn. Dedicated item: 4500 x mult, and if this attack
+        // kills an enemy, one extra all-enemy attack follows
+        // (no chaining).
+        const delay=n>=5?1:0;
+        const base=dedicatedItem(ch)?4500:1500;
         log(`前田慶次 必殺技！全部位に火ダメージ${delay?'＋敵全体1ターン遅延':''}`);
         if(delay>0)popup(360,300,'遅延','#fca5a5');
-        aliveParts().forEach(k=>damagePart(k,allyDmg(1200*mult*affinity('red',BOSS.color),true),'必殺技','red'));
-        if(delay>0){
-          aliveParts().forEach(k=>{if(typeof parts[k].count==='number')parts[k].count+=delay;});
+        const before=new Set(aliveParts());
+        aliveParts().forEach(k=>damagePart(k,allyDmg(base*mult*affinity('red',BOSS.color),true),'必殺技','red'));
+        if(dedicatedItem(ch)&&!isVictory()&&allyHP>0&&
+           [...before].some(k=>!parts[k]||parts[k].hp<=0)){
+          await sleep(380);
+          if(runId!==battleRunId)return;
+          log('前田慶次 追加攻撃！全部位に火ダメージ');
+          aliveParts().forEach(k=>damagePart(k,allyDmg(base*mult*affinity('red',BOSS.color),true),'必殺技','red'));
         }
+        if(delay>0)aliveParts().forEach(k=>{if(typeof parts[k].count==='number')parts[k].count+=delay;});
       }else if(ch.id==='noguchi'){
         // Cleanse party debuffs first (so the heal is not reduced
-        // by a healing-down), then heal 2000 x mult. Hidden:
-        // barrier +1000 per debuff kind removed, no multiplier.
+        // by a healing-down), then heal 2000 x mult. Dedicated
+        // item: heal 2200, barrier 1500 per debuff kind removed,
+        // and up to (safe count) gimmicks are disabled next turn
+        // (water/ice cannot be disabled this way).
         const removed=mobDebuffs.length;
         mobDebuffs=[];
         const heal=allyHeal((dedicatedItem(ch)?2200:2000)*mult);
         allyHP=Math.min(allyMax,allyHP+heal);
-        if(removed>0)barrier+=removed*(dedicatedItem(ch)?1500:1000);
-        log(`野口英世 必殺技！デバフ解除＋味方HP${Math.round(heal)}回復（${Math.round(allyHP)}）${removed>0?`＋バリア${removed*1000}`:''}`);
-        popup(360,300,'+'+Math.round(heal)+(removed>0?' バリア +'+(removed*1000):''),'#93c5fd');
+        let barrierGain=0;
+        if(dedicatedItem(ch)&&removed>0){barrierGain=removed*1500;barrier+=barrierGain;}
+        if(dedicatedItem(ch)){
+          const candidates=GIMMICK_TYPES.filter(g=>g!=='water'&&g!=='ice'&&hasGimmick(g));
+          noguchiGimmickOffNext=candidates.slice(0,n);
+        }
+        log(`野口英世 必殺技！デバフ解除＋味方HP${Math.round(heal)}回復（${Math.round(allyHP)}）${barrierGain>0?`＋バリア${barrierGain}`:''}${noguchiGimmickOffNext.length?`＋次のターンギミック${noguchiGimmickOffNext.length}個無効`:''}`);
+        popup(360,300,'+'+Math.round(heal)+(barrierGain>0?' バリア +'+barrierGain:''),'#93c5fd');
       }else if(ch.id==='shingen'){
-        // 号令 x1.2 fixed this turn (hidden: x1.4 if a red ally
-        // is in the party) + all damage taken halved this turn.
-        const buff=dedicatedItem(ch)?(PARTY.some(p=>p.color==='red')?1.5:1.3):(PARTY.some(p=>p.color==='red')?1.4:1.2);
+        // 号令 x1.2 this turn + damage taken halved this turn.
+        // Dedicated item: 号令 x1.5, and damage actually taken
+        // this turn becomes barrier at next turn start.
+        const buff=dedicatedItem(ch)?1.5:1.2;
         turnAtkMult*=buff;
         shingenHalf=true;
-        log(`武田信玄 必殺技！味方全体攻撃${buff}倍（このターン）＋被ダメージ半減`);
+        if(dedicatedItem(ch))shingenCounter={total:0};
+        log(`武田信玄 必殺技！このターン、味方全体の倍率${buff}倍＋被ダメージ半減`);
         popup(360,300,'号令・半減','#86efac');
       }else if(ch.id==='gennai'){
-        // All parts 1000 x mult, then paralyze the target part:
-        // its countdown still ticks in the enemy phase but it
-        // does not act even at 0. 4 safe: through this turn's
-        // enemy phase; 5 safe: through next turn's as well.
-        log('平賀源内 必殺技！全部位に光ダメージ'+(n>=4?'＋敵単体麻痺':''));
-        aliveParts().forEach(k=>damagePart(k,allyDmg((dedicatedItem(ch)?1100:1000)*mult*affinity('yellow',BOSS.color),true),'必殺技','yellow'));
-        if(n>=(dedicatedItem(ch)?3:4)&&!isVictory()){
-          const key=currentTarget();
-          if(key&&parts[key].hp>0){
-            gennaiParalysis={key,left:n>=5?2:1};
-            popup(PART_POS[key].x,PART_POS[key].y-70,'麻痺','#fde68a');
-            log(`${parts[key].name}が麻痺した！`);
-          }
+        // All enemies 1000 x mult; a 4+ safe paralyzes the target
+        // (its next action is negated, then paralysis clears).
+        // Dedicated item: 1500 x mult and paralysis hits all enemies.
+        log('平賀源内 必殺技！全部位に光ダメージ'+(n>=4?(dedicatedItem(ch)?'＋敵全体麻痺':'＋敵単体麻痺'):''));
+        aliveParts().forEach(k=>damagePart(k,allyDmg((dedicatedItem(ch)?1500:1000)*mult*affinity('yellow',BOSS.color),true),'必殺技','yellow'));
+        if(n>=4&&!isVictory()){
+          const keys=dedicatedItem(ch)?aliveParts():(currentTarget()?[currentTarget()]:[]);
+          keys.forEach(key=>{
+            if(key&&parts[key].hp>0){
+              if(!paralyzedKeys.includes(key))paralyzedKeys.push(key);
+              popup(PART_POS[key].x,PART_POS[key].y-70,'麻痺','#fde68a');
+              log(`${parts[key].name}が麻痺した！`);
+            }
+          });
         }
       }else if(ch.id==='masakado'){
         // Counter after the enemy phase: damage taken this turn
         // x mult to a single enemy, then 50% of that to all
         // enemies. Accumulation happens in allyDamage.
-        masakadoCounter={mult,total:0,allRate:dedicatedItem(ch)?1:0.5};
+        masakadoCounter={mult:mult*multBuff(),total:0,allRate:dedicatedItem(ch)?2:0.5};
         log('平将門 必殺技！このターン受けたダメージで反撃する構え');
         popup(360,300,'反撃の構え','#d8b4fe');
       }else if(ch.id==='seimei'){
-        const delay=dedicatedItem(ch)?(n>=5?2:(n>=3?1:0)):(n>=5?2:(n>=4?1:0)); // 4 safe: 1 turn, 5 safe: 2 turns
+        const delay=n>=5?2:(n>=4?1:0); // 4 safe: 1 turn, 5 safe: 2 turns
         aliveParts().forEach(k=>{if(typeof parts[k].count==='number')parts[k].count+=delay;});
+        // Dedicated item: every stage gimmick is off next turn
+        // (no 3-piece delay).
+        if(dedicatedItem(ch))gimmickOffNext=true;
         // Delay pushes the mirror's next grant back, so reflection can lapse next turn.
         log(delay>0?`安倍晴明 必殺技！敵全体を${delay}ターン遅延`:'安倍晴明 必殺技！（4個以上成立で遅延）');
       }
@@ -6961,7 +7324,7 @@
       attackedIdx.add(chIdx);
       const key=currentTarget();
       partyFlash[chIdx]=performance.now();
-      const dmg=allyDmg(effAtk(ch)*(ch.id==='okita'&&okitaBuffTurns>0?okitaBuffFactor:1)*mult*affinity(ch.color,BOSS.color));
+      const dmg=allyDmg((effAtk(ch)*(ch.id==='okita'&&okitaBuffTurns>0?okitaBuffFactor:1)+turnNormalAtkBonus)*mult*affinity(ch.color,BOSS.color));
       damagePart(key,dmg,`${ch.label}の攻撃`,ch.color);
       await sleep(520);
     }
@@ -6971,26 +7334,12 @@
         if(isVictory()||allyHP<=0)break;
         const key=currentTarget();
         partyFlash[chIdx]=performance.now();
-        const dmg=allyDmg(effAtk(ch)*(ch.id==='okita'&&okitaBuffTurns>0?okitaBuffFactor:1)*mult*affinity(ch.color,BOSS.color));
+        const dmg=allyDmg((effAtk(ch)*(ch.id==='okita'&&okitaBuffTurns>0?okitaBuffFactor:1)+turnNormalAtkBonus)*mult*affinity(ch.color,BOSS.color));
         damagePart(key,dmg,`${ch.label}の攻撃`,ch.color);
         await sleep(520);
       }
     }
-    // Yoritomo follow-up: after NEXT turn's ally attacks, all parts
-    // take 1000 x that turn's multiplier (mult 0 -> no damage).
-    if(yoritomoFollow&&!isVictory()&&allyHP>0){
-      if(yoritomoFollow.fresh){yoritomoFollow.fresh=false;}
-      else{
-        const followMult=yoritomoFollow.mult||1;
-        yoritomoFollow=null;
-        if(mult>0){
-          log(`源頼朝 追撃！全部位に${Math.round(1000*mult*followMult)}闇ダメージ`);
-          aliveParts().forEach(k=>damagePart(k,allyDmg(1000*mult*followMult*affinity('purple',BOSS.color),true),'追撃','purple'));
-          await sleep(620);
-        }
-      }
-    }
-    turnAtkMult=1; // Hideyoshi/Kinjiro buff ends with the ally phase
+    turnAtkMult=1;turnNormalAtkBonus=0; // 号令 / Yoritomo bonus end with the ally phase
     if(okitaBuffTurns>0)okitaBuffTurns--; // Okita: activation turn + next turn
     if(runId!==battleRunId)return;
     if(isVictory()){
@@ -7003,23 +7352,20 @@
     if(allyHP<=0){await animateTopZoom(0,400);if(runId!==battleRunId)return;showDefeatScreen();return;}
     if(runId!==battleRunId)return;
     // ---- enemy phase ----
-    // Gennai paralysis: the part's countdown still ticks, but it
-    // does not act this enemy phase even if the count reaches 0
-    // (next phase it acts normally from the ticked count).
-    const paralyzedKey=(gennaiParalysis&&gennaiParalysis.left>0)?gennaiParalysis.key:null;
-    if(paralyzedKey){
-      const pp=parts[paralyzedKey];
-      if(pp&&pp.hp>0&&typeof pp.count==='number')pp.count--;
-      gennaiParalysis.left--;
-      if(gennaiParalysis.left<=0)gennaiParalysis=null;
-      if(pp&&pp.hp>0)log(`${pp.name}は麻痺して動けない！`);
-    }
+    // Paralysis: when a paralyzed part's action comes up, that
+    // action is negated, its countdown resets to its interval,
+    // and the paralysis clears. Until then it simply waits.
     const mobAttack=async()=>{
       for(const key of Object.keys(parts)){
         const p=parts[key];
-        if(!p.isMob||p.hp<=0||allyHP<=0||isVictory()||key===paralyzedKey)continue;
+        if(!p.isMob||p.hp<=0||allyHP<=0||isVictory())continue;
         p.count--;
-        if(p.count<=0){
+        if(p.count<=0&&paralyzedKeys.includes(key)){
+          paralyzedKeys=paralyzedKeys.filter(k=>k!==key);
+          log(`${p.name}は麻痺して動けない！`);
+          p.count=1;
+          await sleep(420);
+        }else if(p.count<=0){
           const ch=PARTY[Math.floor(Math.random()*PARTY.length)];
           const dmg=p.atk*(1+0.3*(p.atkStacks||0))*enemyBuffMult()*affinity(p.color||BOSS.color,ch.color);
           allyDamage(dmg,false,key);
@@ -7032,7 +7378,7 @@
           if(fx&&allyHP>0&&!isVictory()){
             if(fx.kind)applyMobDebuff(fx.kind,fx.pct,fx.turns);
             if(fx.sp)spGauge=Math.max(0,spGauge+fx.sp); // stocked SP ball is kept
-            if(fx.clearBarrier)barrier=0;
+            if(fx.clearBarrier){const lost=barrier;barrier=0;amakusaBarrierLoss(lost,key);}
             if(fx.healEnemy)aliveParts().forEach(k=>{
               const q=parts[k];q.hp=Math.min(q.max,q.hp+fx.healEnemy*endlessMult());
             });
@@ -7081,8 +7427,15 @@
     // Paralyzed parts already ticked above and never act here.
     const tickPart=async(key,interval,act)=>{
       const p=parts[key];
-      if(!p||p.hp<=0||allyHP<=0||isVictory()||key===paralyzedKey)return;
+      if(!p||p.hp<=0||allyHP<=0||isVictory())return;
       p.count--;
+      if(p.count<=0&&paralyzedKeys.includes(key)){
+        paralyzedKeys=paralyzedKeys.filter(k=>k!==key);
+        log(`${p.name}は麻痺して動けない！`);
+        p.count=typeof interval==='function'?interval():interval;
+        await sleep(420);
+        return;
+      }
       if(p.count<=0){await act();p.count=typeof interval==='function'?interval():interval;}
     };
     if(subStage<2){
@@ -7302,7 +7655,7 @@
     e.preventDefault();
   });
   function onBallUsed(body){
-    if(body.plugin.isSP){spStock=Math.max(0,spStock-1);return;} // consumed once placed, safe or not
+    if(body.plugin.isSP){if(!body.plugin.komachiSP)spStock=Math.max(0,spStock-1);return;} // consumed once placed, safe or not (Komachi's replacement spends no stock)
     // No refill during the turn: the slot stays empty until next turn.
     const idx=ballState.current.indexOf(body.plugin.partyIdx);
     if(idx>=0)ballState.current[idx]=null;
